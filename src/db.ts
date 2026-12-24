@@ -78,12 +78,27 @@ CREATE TRIGGER IF NOT EXISTS org_profiles_ad AFTER DELETE ON org_profiles BEGIN
 -- Meldungen enthalten nie, wer gemeldet hat. excerpt haelt fest, was zum Zeitpunkt der Meldung dort stand.
 CREATE TABLE IF NOT EXISTS reports (
   id TEXT PRIMARY KEY,
-  kind TEXT NOT NULL CHECK (kind IN ('entry','seek','match')),
+  kind TEXT NOT NULL CHECK (kind IN ('entry','seek','match','model')),
   ref_id TEXT NOT NULL,
   reason TEXT NOT NULL,
   title TEXT NOT NULL,
   excerpt TEXT NOT NULL,
   day TEXT NOT NULL
+);
+-- Galerie der 3D-Modelle, immer anonym. Das Vorschaubild rendert der Server selbst, hochladen kann man keine Bilder.
+CREATE TABLE IF NOT EXISTS models (
+  n INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  key_hash TEXT NOT NULL,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL,
+  scene TEXT NOT NULL,
+  image TEXT NOT NULL,
+  day TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS model_videos (
+  model_id TEXT NOT NULL REFERENCES models(id) ON DELETE CASCADE,
+  format TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY (model_id, format)
 );
 -- Titel entfernter Rechercheartikel, damit die Automatik sie nicht gleich wieder anlegt.
 CREATE TABLE IF NOT EXISTS removed_research (title TEXT PRIMARY KEY COLLATE NOCASE);
@@ -191,6 +206,9 @@ export function openDb(path: string) {
   if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
   db.exec(SCHEMA);
+  // SQLite kann eine CHECK-Bedingung nicht ändern, deshalb wird die Tabelle älterer Datenbanken neu angelegt.
+  if (!String(db.prepare("SELECT sql FROM sqlite_master WHERE name = 'reports'").get()!.sql).includes("'model'"))
+    db.exec("BEGIN; ALTER TABLE reports RENAME TO reports_old; " + SCHEMA.match(/CREATE TABLE IF NOT EXISTS reports \([\s\S]*?\n\);/)![0] + " INSERT INTO reports SELECT * FROM reports_old; DROP TABLE reports_old; COMMIT");
   for (const c of ["home", "wish"])
     if (!db.prepare("SELECT 1 FROM pragma_table_info('dialog_seeks') WHERE name = ?").get(c))
       db.exec(`ALTER TABLE dialog_seeks ADD COLUMN ${c} TEXT NOT NULL DEFAULT ''`);

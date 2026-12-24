@@ -39,23 +39,24 @@ function queue<T>(job: () => Promise<T>): Promise<T> {
   return run;
 }
 
-function render(mode: "preview" | "video", target: string, scene: Scene, signal: AbortSignal) {
-  return new Promise<void>((resolve, reject) => {
+function render(args: string[], scene: Scene, signal: AbortSignal) {
+  return new Promise<string>((resolve, reject) => {
     signal.throwIfAborted();
     // Eigene Prozessgruppe, damit beim Abbruch auch ffmpeg endet. Zugangsdaten aus der Umgebung bekommt der Prozess nicht.
-    const p = spawn(program(), [mode, target], { detached: true, env: { PATH: process.env.PATH }, stdio: ["pipe", "ignore", "pipe"] });
-    let err = "";
+    const p = spawn(program(), args, { detached: true, env: { PATH: process.env.PATH }, stdio: ["pipe", "pipe", "pipe"] });
+    let err = "", out = "";
     const kill = () => { try { process.kill(-p.pid!, "SIGKILL"); } catch { /* schon beendet */ } };
     const timer = setTimeout(kill, 150_000);
     const end = () => { clearTimeout(timer); signal.removeEventListener("abort", kill); };
     signal.addEventListener("abort", kill);
     try { setPriority(p.pid!, constants.priority.PRIORITY_BELOW_NORMAL); } catch { /* dann eben mit normaler Priorität */ }
     p.stderr.on("data", (d) => { if (err.length < 2000) err += d; });
+    p.stdout.on("data", (d) => { out = (out + d).slice(-2000); });
     p.stdin.on("error", () => {});
     p.on("error", (e) => { end(); reject(e); });
     p.on("close", (code) => {
       end();
-      if (code === 0) resolve();
+      if (code === 0) resolve(out);
       else reject(code === 2 ? new SceneError(err.trim().slice(0, 500)) : new Error("Das Rendern wurde abgebrochen."));
     });
     p.stdin.end(JSON.stringify(scene));
@@ -68,12 +69,19 @@ const inTemp = async <T>(job: (dir: string) => Promise<T>) => {
 
 /** Zwei kleine Bilder (bei 25 % und 75 % der Zeit) als PNG in Base64. */
 export const previewScene = (scene: Scene, signal: AbortSignal) => queue(() => inTemp(async (dir) => {
-  await render("preview", dir, scene, signal);
+  await render(["preview", dir], scene, signal);
   return Promise.all(["0.png", "1.png"].map((f) => readFile(join(dir, f), "base64")));
 }));
 /** Das fertige Video. Auf dem Server bleibt nichts davon liegen. */
 export const renderVideo = (scene: Scene, format: keyof typeof FORMATS, signal: AbortSignal) => queue(() => inTemp(async (dir) => {
   const file = join(dir, `video.${format}`);
-  await render("video", file, scene, signal);
+  await render(["video", file], scene, signal);
   return readFile(file);
+}));
+const PrintInfo = z.object({ watertight: z.boolean(), volume: z.number(), size: z.array(z.number()).length(3), triangles: z.int() });
+/** Der Körper zu einem Zeitpunkt als STL-Datei für den 3D-Druck, mit Maßen in mm und Volumen in mm³. */
+export const renderStl = (scene: Scene, at: number, signal: AbortSignal) => queue(() => inTemp(async (dir) => {
+  const file = join(dir, "modell.stl");
+  const info = PrintInfo.parse(JSON.parse((await render(["stl", file, String(at)], scene, signal)).trim().split("\n").at(-1)!));
+  return { info, file: await readFile(file) };
 }));

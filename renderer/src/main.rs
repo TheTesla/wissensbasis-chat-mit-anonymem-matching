@@ -2,6 +2,8 @@
 //!
 //! `wissensnetz-renderer preview DIR`  schreibt DIR/0.png und DIR/1.png
 //! `wissensnetz-renderer video DATEI`  schreibt ein Video (mp4 oder webm)
+//! `wissensnetz-renderer stl DATEI ZEIT`  schreibt den Körper zur Zeit ZEIT (Sekunden) für den
+//! 3D-Druck und seine Kennwerte als JSON auf die Standardausgabe
 //!
 //! Exit-Code 2: Die Szene ist fehlerhaft, die Meldung ist für den Nutzer bestimmt.
 
@@ -14,8 +16,12 @@ use std::time::{Duration, Instant};
 use expr::{parse, valid_name, Expr, Slots, MAX_LETS};
 use serde::Deserialize;
 use xyzcadrs::video::{default_lights, render_video_with};
+use xyzcadrs::validate::{read_stl, stats};
 use xyzcadrs::{render_frame, Camera, Error, Frame, VideoOptions};
 
+/// Feineres Raster für den Druck; es entsteht nur ein Körper, deshalb darf er mehr Aufwand kosten.
+const CELLS_STL: [f64; 4] = [200.0, 193.7, 171.3, 121.9];
+const EVALS_STL: u32 = 30_000_000;
 const FPS: f64 = 25.0;
 /// Rasterwürfel je Kante des Bauraums.
 const CELLS: f64 = 120.0;
@@ -99,7 +105,8 @@ fn rgb(hex: &str) -> Option<[f64; 3]> {
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [mode, target] = args.as_slice() else { return Err("Aufruf: preview DIR | video DATEI".into()) };
+    const USAGE: &str = "Aufruf: preview DIR | video DATEI | stl DATEI ZEIT";
+    let [mode, target, rest @ ..] = args.as_slice() else { return Err(USAGE.into()) };
     let mut input = String::new();
     std::io::stdin().take(100_000).read_to_string(&mut input).map_err(|e| e.to_string())?;
     let scene: Scene = serde_json::from_str(&input).map_err(|e| format!("Szene ungültig: {e}"))?;
@@ -132,7 +139,7 @@ fn run() -> Result<(), String> {
     let parallel = AtomicUsize::new(1);
     let (rough, solid) = (AtomicBool::new(false), AtomicBool::new(false));
     // Außerhalb des Bauraums ist Luft. So bleibt jede Oberfläche endlich und geschlossen.
-    let limit = scene.extent * 0.99;
+    let limit = scene.extent * 0.98713;
     let field = |p: [f64; 3], f: Frame| {
         if rough.load(Relaxed) || p.iter().any(|v| v.abs() > limit) {
             return 0;
@@ -197,7 +204,49 @@ fn run() -> Result<(), String> {
             parallel.store(o.parallel, Relaxed);
             render_video_with(&field, &camera, &lights, target, &o, &mut |_| !rough.load(Relaxed) && start.elapsed() < TIME_LIMIT).map_err(explain)?;
         }
-        _ => return Err("Aufruf: preview DIR | video DATEI".into()),
+        "stl" => {
+            let t: f64 = rest.first().and_then(|a| a.parse().ok()).filter(|t| (0.0..=scene.duration).contains(t)).ok_or("Der Zeitpunkt liegt außerhalb des Videos.")?;
+            // Ein Abbruch mitten im Rendern hält den Speicher klein; die Auswertung selbst kann keinen Fehler melden.
+            struct TooRough;
+            std::panic::set_hook(Box::new(|_| {}));
+            // Berührt eine Kante genau das Raster, bleibt manchmal ein winziges Loch. Dann hilft ein leicht anderes Raster.
+            let mut best: Option<(xyzcadrs::MeshStats, Vec<u8>)> = None;
+            let mut too_rough = false;
+            for cells in CELLS_STL {
+                let used = AtomicU32::new(0);
+                // Materialien verschmelzen: Trennwände im Inneren würden den Druck stören.
+                let solid = |p: [f64; 3]| {
+                    if used.fetch_add(1, Relaxed) > EVALS_STL {
+                        std::panic::panic_any(TooRough);
+                    }
+                    u8::from(p.iter().all(|v| v.abs() <= limit) && body.out[0].eval(&body.slots(p, t)).round() as u8 != 0)
+                };
+                let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| xyzcadrs::render(&solid, 2.0 * scene.extent / cells, -scene.extent, scene.extent, SEARCH)));
+                let mut mesh = match made {
+                    Ok(Ok(mesh)) => mesh,
+                    Ok(Err(Error::NoSolidFound { .. })) => return Err("Zu diesem Zeitpunkt ist kein Körper da.".into()),
+                    Ok(Err(e)) => return Err(e.to_string()),
+                    Err(e) if e.is::<TooRough>() => { too_rough = true; continue }
+                    Err(_) => return Err("Aus dieser Formel ließ sich kein Körper bilden.".into()),
+                };
+                mesh.merge_planes(xyzcadrs::DEFAULT_MERGE_TOL).map_err(explain)?;
+                xyzcadrs::export::write_stl(target, &mesh.vertices, &mesh.polygons).map_err(|e| e.to_string())?;
+                let s = stats(&read_stl(target).map_err(explain)?, 5);
+                // Bei sehr feinen Modellen lohnen weitere Versuche nicht, sie dauern zu lange.
+                let done = s.triangles > 0 && (s.watertight || s.triangles > 400_000);
+                if s.triangles > 0 && (best.is_none() || s.watertight) {
+                    best = Some((s, std::fs::read(target).map_err(|e| e.to_string())?));
+                }
+                if done { break }
+            }
+            let Some((s, file)) = best else {
+                return Err(if too_rough { "Die Formel ist zu zerklüftet. Bitte gröbere Strukturen verwenden." } else { "Aus dieser Formel ließ sich kein Körper bilden." }.into());
+            };
+            std::fs::write(target, file).map_err(|e| e.to_string())?;
+            let size = [0, 1, 2].map(|i| s.bbox[1][i] - s.bbox[0][i]);
+            println!("{}", serde_json::json!({ "watertight": s.watertight, "volume": s.volume, "size": size, "triangles": s.triangles }));
+        }
+        _ => return Err(USAGE.into()),
     }
     Ok(())
 }

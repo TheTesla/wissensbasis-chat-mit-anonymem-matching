@@ -98,11 +98,11 @@ function renderLogin(register = false) {
 const waiting = () => matches.filter((m) => m.mine === null || m.unread).length;
 function go(v) { view = v; $("#app").classList.remove("menu"); render(); }
 function sidebar() {
-  const nav = (id, label, n) => h("button", { className: view === id ? "nav on" : "nav", onclick: () => go(id) }, label, n ? h("b", { className: "count" }, String(n)) : null);
+  const nav = (id, label, n) => h("button", { className: view === id || (id === "gallery" && view.startsWith("gallery:")) ? "nav on" : "nav", onclick: () => go(id) }, label, n ? h("b", { className: "count" }, String(n)) : null);
   return h("aside", {},
     h("div", { className: "brand" }, h("img", { src: "/icon.svg", alt: "", width: 28 }), "Wissensnetz"),
     h("button", { className: "primary", onclick: () => { convId = null; go("chat"); $("#input")?.focus(); } }, "Neuer Chat"),
-    h("nav", {}, nav("wiki", "Wiki"), nav("contacts", "Kontakte", waiting()), nav("profile", "Mein Profil"), nav("orgs", "Organisationen"), nav("apps", "Apps"), communities().filter((a) => store.data.apps[a.id]).map((a) => nav(`events:${a.id}`, a.nav)), store.data.apps.weitergeben && nav("inventory", "Inventar"), me.moderator && nav("reports", "Moderation")),
+    h("nav", {}, nav("wiki", "Wiki"), nav("contacts", "Kontakte", waiting()), nav("profile", "Mein Profil"), nav("orgs", "Organisationen"), nav("apps", "Apps"), communities().filter((a) => store.data.apps[a.id]).map((a) => nav(`events:${a.id}`, a.nav)), store.data.apps.video && nav("gallery", "Galerie"), store.data.apps.weitergeben && nav("inventory", "Inventar"), me.moderator && nav("reports", "Moderation")),
     h("h3", {}, "Verlauf"),
     h("div", { className: "convs" }, store.data.convs.map((c) => h("div", { className: view === "chat" && c.id === convId ? "conv on" : "conv" },
       h("button", { onclick: () => { convId = c.id; go("chat"); } }, c.title),
@@ -120,7 +120,7 @@ function render() {
   $("#app").replaceChildren(sidebar(), h("main", { id: "main" },
     h("button", { className: "burger icon", "aria-label": "Menü", onclick: () => $("#app").classList.toggle("menu") }, "☰"),
     h("div", { id: "view", className: page })));
-  ({ chat: viewChat, wiki: viewWiki, contacts: viewContacts, profile: viewProfile, orgs: viewOrgs, apps: viewApps, events: viewEvents, inventory: viewInventory, reports: viewReports })[page]($("#view"), arg);
+  ({ chat: viewChat, wiki: viewWiki, contacts: viewContacts, profile: viewProfile, orgs: viewOrgs, apps: viewApps, events: viewEvents, inventory: viewInventory, gallery: viewGallery, reports: viewReports })[page]($("#view"), arg);
 }
 const refreshSidebar = () => $("aside")?.replaceWith(sidebar());
 
@@ -353,7 +353,7 @@ function viewProfile(root) {
     h("button", { className: "danger", onclick: act(async () => {
       if (!confirm("Konto und alle Daten endgültig löschen?")) return;
       // Erst die anonymen Daten: Der Server könnte sie dem Konto später nicht mehr zuordnen.
-      const path = { entry: "entries", seek: "seeks", listing: "seeks", guest: "matches" };
+      const path = { entry: "entries", model: "models", seek: "seeks", listing: "seeks", guest: "matches" };
       for (const k of [...store.data.keyring]) {
         await anon(k.key, "DELETE", `/${path[k.kind]}/${k.id}`).catch((e) => { if (e.status !== 404) throw e; });
         dropKey(k.id);
@@ -368,7 +368,7 @@ async function poll() {
   if (!me || document.hidden) return;
   const user = me;
   // Eine Anfrage je Schlüssel, damit der Server sie nicht in einem Aufruf gebündelt sieht.
-  const lists = await Promise.all(store.data.keyring.filter((k) => k.kind !== "entry").map((k) =>
+  const lists = await Promise.all(store.data.keyring.filter((k) => !["entry", "model"].includes(k.kind)).map((k) =>
     anon(k.key, "GET", "/matches").then((r) => r.map((m) => ({ ...m, keyId: k.id }))).catch(() => matches.filter((m) => m.keyId === k.id))));
   if (me !== user) return;
   let next = lists.flat();
@@ -570,7 +570,7 @@ function viewApps(root) {
             const state = store.newKey(); sessionStorage.setItem("app-state", state);
             location.href = (await api("POST", `/apps/${a.id}/authorize`, { state })).url;
           }) }, `Mit ${a.name} verbinden`),
-          con && h("button", { onclick: () => set({}) }, "Trennen"), inst && !post && a.kind !== "video" && h("button", { className: "primary", onclick: () => go(a.kind === "reuse" ? "inventory" : `events:${a.id}`) }, "Öffnen"), inst && h("button", { onclick: act(async () => {
+          con && h("button", { onclick: () => set({}) }, "Trennen"), inst && !post && h("button", { className: "primary", onclick: () => go(a.kind === "video" ? "gallery" : a.kind === "reuse" ? "inventory" : `events:${a.id}`) }, "Öffnen"), inst && h("button", { onclick: act(async () => {
             // Ohne die App sähe der Nutzer seine laufenden Angebote nicht mehr, also vorher zurückziehen.
             if (a.kind === "reuse") { for (const it of store.data.inventory) await relist(it); await poll(); }
             set(null);
@@ -674,32 +674,94 @@ function editEvent(o) {
 // ---------- 3D-Video ----------
 /** Fertige Videos, nur bis zum Neuladen der Seite. */
 const videos = new Map();
-function videoCard(c) {
-  const out = h("div");
+const fileName = (title, ext) => `${title.replace(/[^\p{L}\p{N} _-]/gu, "") || "Modell"}.${ext}`;
+const saveBlob = (blob, name) => { const url = URL.createObjectURL(blob); h("a", { href: url, download: name }).click(); setTimeout(() => URL.revokeObjectURL(url), 10_000); };
+/** Bereich, der ein Video lädt und abspielt. load(format) liefert die Serverantwort. */
+function player(id, title, load) {
+  const el = h("div"), video = () => el.querySelector("video");
   const show = () => {
-    const v = videos.get(c.id);
-    if (!v) return;
-    const el = h("video", { src: v.url, controls: true, loop: true, muted: true, autoplay: true, playsInline: true });
-    out.replaceChildren(el, h("div", { className: "row" }, h("a", { href: v.url, download: `${c.title.replace(/[^\p{L}\p{N} _-]/gu, "")}.${v.format}` }, "Herunterladen")));
+    const v = videos.get(id);
+    el.replaceChildren(...(v ? [h("video", { src: v.url, controls: true, loop: true, muted: true, autoplay: true, playsInline: true }),
+      h("div", { className: "row" }, h("a", { href: v.url, download: fileName(title, v.format) }, "Video herunterladen"))] : []));
   };
-  const edit = h("textarea", { rows: 12, className: "mono", "aria-label": "Modell als JSON", value: JSON.stringify(c.scene, null, 2) });
   show();
-  return h("section", { className: "card" }, h("h4", {}, c.title), out,
-    h("div", { className: "row" }, h("button", { className: "primary", onclick: act(async () => {
-      let scene;
-      try { scene = JSON.parse(edit.value); } catch { throw new Error("Das geänderte Modell ist kein gültiges JSON."); }
-      // Manche freien Browser spielen kein H.264 ab.
-      const format = document.createElement("video").canPlayType('video/mp4; codecs="avc1.640028"') ? "mp4" : "webm";
-      const old = videos.get(c.id);
-      out.replaceChildren(h("p", { className: "muted" }, "Das Video wird gerendert. Das dauert meist unter einer Minute."));
-      try {
-        const blob = await (await request("POST", "/video", { scene, format }, auth())).blob();
-        c.scene = scene; store.save();
-        if (old) URL.revokeObjectURL(old.url);
-        videos.set(c.id, { url: URL.createObjectURL(blob), format });
-      } finally { out.replaceChildren(); show(); }
-    }) }, "Video rendern")),
+  return { el, at: () => video()?.currentTime ?? 0, async run() {
+    // Manche freien Browser spielen kein H.264 ab.
+    const format = document.createElement("video").canPlayType('video/mp4; codecs="avc1.640028"') ? "mp4" : "webm", old = videos.get(id);
+    el.replaceChildren(h("p", { className: "muted" }, "Das Video wird gerendert. Das dauert meist unter einer Minute."));
+    try {
+      const blob = await (await load(format)).blob();
+      if (old) URL.revokeObjectURL(old.url);
+      videos.set(id, { url: URL.createObjectURL(blob), format });
+    } finally { show(); }
+  } };
+}
+const num = (v, digits = 1) => v.toLocaleString("de", { maximumFractionDigits: digits });
+function printDialog(title, scene, at) {
+  const time = h("input", { type: "number", min: 0, max: scene.duration, step: 0.01, value: Math.min(at, scene.duration).toFixed(2), required: true }), out = h("div");
+  dialog(`Für den 3D-Druck: ${title}`, h("form", { onsubmit: act(async () => {
+    out.replaceChildren(h("p", { className: "muted" }, "Die Datei wird berechnet."));
+    try {
+      const res = await request("POST", "/stl", { scene, at: Number(time.value) }, auth()), info = JSON.parse(res.headers.get("X-Model-Info"));
+      saveBlob(await res.blob(), fileName(title, "stl"));
+      out.replaceChildren(h("p", {}, `Größe ${info.size.map((v) => num(v)).join(" × ")} mm, Volumen ${num(info.volume / 1000, 2)} cm³.`),
+        h("p", { className: info.watertight ? "muted" : "notice" }, info.watertight ? "Die Oberfläche ist geschlossen, eine Voraussetzung für den Druck." : "Die Oberfläche hat kleine Lücken. Viele Druckprogramme reparieren sie selbst, prüfe es dort vor dem Druck."));
+    } catch (e) { out.replaceChildren(); throw e; }
+  }) }, field("Zeitpunkt in Sekunden", time, `Zwischen 0 und ${num(scene.duration)}. Voreingestellt ist die Stelle, an der dein Video gerade steht.`),
+    h("div", { className: "row" }, h("button", { className: "primary" }, "STL herunterladen"))), out,
+    h("small", { className: "muted" }, "Eine STL-Datei enthält keine Farben. Ob Stützen nötig sind und die Wände dick genug sind, zeigt dein Druckprogramm."));
+}
+function publishModel(title, scene) {
+  dialog("In der Galerie veröffentlichen", h("p", {}, "Alle Nutzer können das Modell ansehen, herunterladen und weiterentwickeln. Veröffentlicht wird ohne deinen Namen und ohne Verbindung zu deinem Konto. Schreib deshalb auch in Titel und Beschreibung nichts, was dich verrät."),
+    h("form", { onsubmit: act(async (e) => {
+      const f = new FormData(e.target), t = f.get("title").trim();
+      await anonCreate("/models", { title: t, description: f.get("description"), scene, free: true }, "model", t);
+      closeDialog(); toast("In der Galerie veröffentlicht"); go(`gallery:${store.data.keyring.at(-1).id}`);
+    }) }, field("Titel", h("input", { name: "title", value: title, required: true, maxLength: 80 })),
+      field("Beschreibung (optional)", h("textarea", { name: "description", rows: 3, maxLength: 1000 })),
+      h("label", { className: "toggle" }, h("input", { type: "checkbox", required: true }), "Das Modell verletzt keine fremden Rechte, und ich gebe es frei: Jeder darf es ohne Bedingungen nutzen (CC0 1.0)."),
+      h("div", { className: "row" }, h("button", { className: "primary" }, "Veröffentlichen"))));
+}
+function videoCard(c) {
+  const edit = h("textarea", { rows: 12, className: "mono", "aria-label": "Modell als JSON", value: JSON.stringify(c.scene, null, 2) });
+  const current = () => { try { return JSON.parse(edit.value); } catch { throw new Error("Das geänderte Modell ist kein gültiges JSON."); } };
+  const p = player(c.id, c.title, async (format) => { const scene = current(), res = await request("POST", "/video", { scene, format }, auth()); c.scene = scene; store.save(); return res; });
+  return h("section", { className: "card" }, h("h4", {}, c.title), p.el,
+    h("div", { className: "row" }, h("button", { className: "primary", onclick: act(p.run) }, "Video rendern"),
+      h("button", { onclick: act(async () => printDialog(c.title, current(), p.at())) }, "Für den 3D-Druck"),
+      h("button", { onclick: act(async () => publishModel(c.title, current())) }, "In der Galerie veröffentlichen")),
     h("details", {}, h("summary", {}, "Modell ansehen und ändern"), edit));
+}
+const picture = (m) => h("img", { src: `data:image/png;base64,${m.image}`, alt: `Vorschau: ${m.title}`, width: 512, height: 288 });
+async function viewGallery(root, id) {
+  if (id) return viewModel(root, id);
+  const grid = h("div", { className: "tiles" }), more = h("button", { hidden: true, onclick: act(() => load()) }, "Weitere laden"), search = h("input", { type: "search", placeholder: "Galerie durchsuchen", "aria-label": "Galerie durchsuchen" });
+  let before, round = 0;
+  const load = async (fresh) => {
+    const mine = fresh ? ++round : round, rows = await api("GET", `/gallery?${new URLSearchParams({ q: search.value, ...(!fresh && before && { before }) })}`);
+    if (mine !== round) return;
+    if (fresh) grid.replaceChildren(...(rows.length ? [] : [h("p", { className: "muted" }, search.value ? "Nichts gefunden." : "Noch keine Modelle. Lass dir im Chat eines entwerfen und veröffentliche es als Erstes.")]));
+    before = rows.at(-1)?.n; more.hidden = rows.length < 12;
+    grid.append(...rows.map((m) => h("button", { className: "item tile", onclick: () => go(`gallery:${m.id}`) }, picture(m), h("strong", {}, m.title))));
+  };
+  let timer; search.oninput = () => { clearTimeout(timer); timer = setTimeout(() => load(true).catch((e) => toast(e.message)), 250); };
+  root.append(h("h1", {}, "Galerie"), h("p", { className: "muted" }, "3D-Modelle, die Nutzer zur freien Verwendung (CC0) veröffentlicht haben."), search, grid, more);
+  await load(true).catch((e) => toast(e.message));
+}
+async function viewModel(root, id) {
+  let m;
+  try { m = await api("GET", `/gallery/${id}`); } catch (e) { root.append(h("p", {}, e.message), h("button", { onclick: () => go("gallery") }, "Zur Galerie")); return; }
+  const own = store.data.keyring.find((k) => k.kind === "model" && k.id === id), p = player(`g:${id}`, m.title, (format) => request("GET", `/gallery/${id}/video?format=${format}`, undefined, auth()));
+  const still = videos.has(`g:${id}`) ? null : h("div", { className: "still" }, picture(m));
+  root.append(h("button", { className: "link", onclick: () => go("gallery") }, "Zur Galerie"), h("h1", {}, m.title), ...(still ? [still] : []), p.el,
+    h("div", { className: "row" }, h("button", { className: "primary", onclick: act(async () => { await p.run(); still?.remove(); }) }, "Video ansehen"), h("button", { onclick: () => printDialog(m.title, m.scene, p.at()) }, "Für den 3D-Druck"),
+      h("button", { onclick: () => {
+        // Der fremde Titel bleibt in der Oberfläche; an Claude gehen nur die geprüften Formeln.
+        const c = { id: crypto.randomUUID(), title: m.title.slice(0, 60), messages: [{ role: "user", content: "Ich möchte ein Modell aus der Galerie weiterentwickeln." }, { role: "assistant", content: "Hier ist das Modell. Was möchtest du ändern?", cards: [{ kind: "video", id: crypto.randomUUID(), title: "Modell aus der Galerie", scene: m.scene }] }] };
+        store.data.convs.unshift(c); store.save(); convId = c.id; go("chat");
+      } }, "Weiterentwickeln"),
+      own ? h("button", { className: "danger", onclick: act(async () => { if (!confirm(`„${m.title}“ aus der Galerie löschen?`)) return; await anon(own.key, "DELETE", `/models/${id}`); dropKey(id); toast("Gelöscht"); go("gallery"); }) }, "Löschen") : reportButton((reason) => api("POST", `/gallery/${id}/report`, { reason }))),
+    m.description ? h("p", {}, m.description) : "", h("small", { className: "muted" }, `Veröffentlicht am ${new Date(`${m.day}T12:00`).toLocaleDateString("de")}, frei nutzbar (CC0 1.0)`));
 }
 
 // ---------- Weitergeben ----------
@@ -849,7 +911,7 @@ const reportButton = (submit, hint = "") => h("button", { onclick: act(async () 
   if (reason) { await submit(reason); toast("Danke, die Meldung ist eingegangen."); }
 }) }, "Melden");
 async function viewReports(root) {
-  const list = h("div", { className: "list" }), queue = h("div", { className: "list" }), takers = h("div", { className: "list" }), lage = h("div", { className: "list" }), kinds = { entry: "Öffentlicher Eintrag", seek: "Kontaktgesuch", match: "Kontakt-Chat" };
+  const list = h("div", { className: "list" }), queue = h("div", { className: "list" }), takers = h("div", { className: "list" }), lage = h("div", { className: "list" }), kinds = { entry: "Öffentlicher Eintrag", seek: "Kontaktgesuch", match: "Kontakt-Chat", model: "3D-Modell" };
   root.append(h("header", {}, h("h1", {}, "Moderation")), h("p", { className: "muted" }, "Wer gemeldet hat, wird nicht gespeichert."), h("h2", {}, "Meldungen"), list, h("h2", {}, "Veranstaltungen zur Freigabe"), queue, h("h2", {}, "Essens-Abnehmer zur Freigabe"), takers, h("h2", {}, "Lagebewertung zur Freigabe"), lage);
   try {
     const [rows, events, food, world] = await Promise.all([api("GET", "/moderation/reports"), api("GET", "/moderation/events"), api("GET", "/moderation/food"), api("GET", "/moderation/tensions")]);
@@ -865,7 +927,7 @@ async function viewReports(root) {
       : [h("p", { className: "muted" }, "Nichts zu prüfen. Achte bei Einträgen darauf, dass die Organisation echt ist; im Zweifel dort nachfragen.")]));
     const act2 = (r, remove) => act(async () => { if (remove && !confirm(`„${r.title}“ endgültig entfernen?`)) return; await api("POST", `/moderation/reports/${r.id}`, { remove }); render(); });
     list.replaceChildren(...(rows.length ? rows.map((r) => h("div", { className: "item" }, h("strong", {}, r.title), h("span", { className: "badge" }, kinds[r.kind]),
-      h("p", { className: "notice" }, r.reason), h("pre", { className: "excerpt" }, r.excerpt), h("small", {}, r.day),
+      h("p", { className: "notice" }, r.reason), h("pre", { className: "excerpt" }, r.excerpt), r.kind === "model" && h("button", { className: "link", onclick: () => go(`gallery:${r.ref_id}`) }, "Modell ansehen"), h("small", {}, r.day),
       h("div", { className: "row" }, h("button", { className: "danger", onclick: act2(r, true) }, r.kind === "match" ? "Kontakt beenden" : "Entfernen"), h("button", { onclick: act2(r, false) }, "In Ordnung"))))
       : [h("p", { className: "muted" }, "Keine offenen Meldungen.")]));
   } catch (e) { toast(e.message); }

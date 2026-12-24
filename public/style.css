@@ -54,3 +54,4 @@ dialog { width: min(680px, calc(100vw - 2rem)); max-height: 90dvh; border: 1px s
 .translated { display: block; margin-top: .4rem; padding-top: .4rem; border-top: 1px solid currentColor; } .link.small { display: block; font-size: .8rem; margin-top: .3rem; }
 .code { font-family: ui-monospace, monospace; letter-spacing: .05em; margin: .4rem 0; } dialog details { margin: .5rem 0; } dialog summary { cursor: pointer; }
 video { display: block; width: 100%; border-radius: 8px; aspect-ratio: 16 / 9; background: var(--line, #ddd); } .mono { font-family: ui-monospace, monospace; font-size: .8rem; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: .8rem; margin: 1rem 0; } .tile { padding: .6rem; text-align: left; } .tile img, .still img { width: 100%; height: auto; border-radius: 6px; display: block; } .tile strong { display: block; margin-top: .5rem; overflow-wrap: anywhere; }

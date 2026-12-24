@@ -446,7 +446,10 @@ test("Menschen statt Fronten: Abgleich über Grenzen, geprüfte Lage, Übersetzu
 });
 
 const { videoAvailable } = await import("../src/video.ts");
-test("3D-Video: Vorschau für Claude, Video für den Nutzer, nur Formeln", { skip: !videoAvailable() && "Renderer nicht gebaut (npm run build:renderer)" }, async () => {
+test("3D-Video: Vorschau für Claude, Video für den Nutzer, nur Formeln", { skip: !videoAvailable() && "Renderer nicht gebaut (npm run build:renderer)" }, async (t) => {
+  // Eigenes Verzeichnis, damit andere laufende Server das Ergebnis nicht verfälschen.
+  const { mkdtempSync, readdirSync, rmSync } = await import("node:fs"), dir = mkdtempSync("/tmp/wissen-test-"), before = process.env.TMPDIR;
+  process.env.TMPDIR = dir; t.after(() => { if (before) process.env.TMPDIR = before; else delete process.env.TMPDIR; });
   const u = await user("zoe");
   assert.ok((await u("GET", "/apps")).body.find((a: { id: string }) => a.id === "video").available);
   const from = mock.requests.length;
@@ -466,8 +469,36 @@ test("3D-Video: Vorschau für Claude, Video für den Nutzer, nur Formeln", { ski
   for (const material of ["process.exit()", "import os", "0"]) assert.equal((await post({ ...card.scene, material })).status, 400);
   assert.equal((await post(card.scene, "../x")).status, 400); assert.equal((await post({ ...card.scene, duration: 1000 })).status, 400);
   assert.equal((await call("POST", "/video", {}, { scene: card.scene, format: "mp4" })).status, 401);
-  const { readdirSync } = await import("node:fs"), { tmpdir } = await import("node:os");
-  assert.ok(!readdirSync(tmpdir()).some((f) => f.startsWith("wissensnetz-video-")), "nichts bleibt liegen");
+  const stl = (scene: unknown, at: number) => fetch(`${base}/stl`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify({ scene, at }) });
+  const cube = { ...card.scene, lets: [], material: "max(abs(x),abs(y),abs(z)) < 5 + 10*t ? (x>0 ? 1 : 2) : 0" }, s = await stl(cube, 0.3);
+  const info = JSON.parse(s.headers.get("x-model-info")!), file = Buffer.from(await s.arrayBuffer());
+  assert.ok(info.watertight); assert.ok(info.size.every((v: number) => Math.abs(v - 16) < 0.01), "Maße zum gewählten Zeitpunkt"); assert.ok(Math.abs(info.volume / 4096 - 1) < 0.001);
+  assert.equal(file.length, 84 + 50 * file.readUInt32LE(80), "gültige STL-Datei");
+  assert.equal((await stl(cube, 5)).status, 400);
+  assert.deepEqual(readdirSync(dir), [], "nichts bleibt liegen"); rmSync(dir, { recursive: true });
+});
+
+test("Galerie: anonym veröffentlichen, ansehen, melden, löschen", { skip: !videoAvailable() }, async () => {
+  const u = await user("abel"), k = key(), k2 = key();
+  const scene = { lets: [], material: "hypot(x,y,z)<9", extent: 12, duration: 0.2, camera: { distance: "40", azimuth: "0", elevation: "20" }, colors: [], geheim: "abel war hier" };
+  const post = async (kk: string, extra = {}) => anon(kk, "POST", "/models", { ticket: await ticket(u), title: "Kugel", description: "Rollt gut", scene, free: true, ...extra });
+  assert.equal((await post(k, { free: false })).status, 400); assert.equal((await post(k, { scene: { ...scene, material: "foo" } })).status, 400);
+  assert.equal((await anon(k, "POST", "/models", { ticket: "x.1.y.00", title: "a", description: "", scene, free: true })).status, 403);
+  const { id } = (await post(k)).body, second = (await post(k2, { title: "Zweite" })).body.id;
+  const row = db.prepare("SELECT * FROM models WHERE id = ?").get(id)!;
+  assert.ok(!JSON.stringify(row).includes("abel"), "nur bekannte Felder, kein Bezug zum Konto");
+  const list = (await u("GET", "/gallery")).body;
+  assert.deepEqual(list.map((m: { title: string }) => m.title), ["Zweite", "Kugel"]); assert.ok(list[0].image.startsWith("iVBOR"));
+  assert.equal((await u("GET", `/gallery?before=${list[0].n}`)).body.length, 1); assert.equal((await u("GET", "/gallery?q=rollt")).body.length, 2); assert.equal((await u("GET", "/gallery?q=%25")).body.length, 0);
+  assert.equal((await call("GET", "/gallery", {})).status, 401);
+  const views = await Promise.all([1, 2].map(() => u("GET", `/gallery/${id}/video?format=mp4`)));
+  assert.ok(views.every((v) => v.status === 200 && v.text.slice(4, 8) === "ftyp")); assert.equal(db.prepare("SELECT count(*) AS n FROM model_videos").get()!.n, 1, "nur einmal gerendert");
+  assert.equal((await anon(k2, "DELETE", `/models/${id}`)).status, 404); assert.equal((await anon(k, "DELETE", `/models/${id}`)).status, 204);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM model_videos").get()!.n, 0); assert.equal((await u("GET", `/gallery/${id}`)).status, 404);
+  assert.equal((await u("POST", `/gallery/${second}/report`, { reason: "gefährlich" })).status, 201);
+  const token = (await call("POST", "/login", {}, { name: "Mona", password: "sehr-geheim-123" })).body.token, mod = (m: string, p: string, b?: unknown) => call(m, p, { authorization: `Bearer ${token}` }, b);
+  const r = (await mod("GET", "/moderation/reports")).body.find((x: { kind: string }) => x.kind === "model");
+  await mod("POST", `/moderation/reports/${r.id}`, { remove: true }); assert.equal((await u("GET", "/gallery")).body.length, 0);
 });
 
 test("Ältere Datenbank wird ergänzt", async () => {
@@ -475,9 +506,10 @@ test("Ältere Datenbank wird ergänzt", async () => {
   const { mkdtempSync, rmSync } = await import("node:fs"), { tmpdir } = await import("node:os"), { join } = await import("node:path");
   const dir = mkdtempSync(join(tmpdir(), "wissen-")), file = join(dir, "alt.db");
   const old = new DatabaseSync(file);
-  old.exec("CREATE TABLE dialog_seeks (seek_id TEXT PRIMARY KEY); INSERT INTO dialog_seeks VALUES ('alt')"); old.close();
+  old.exec("CREATE TABLE dialog_seeks (seek_id TEXT PRIMARY KEY); INSERT INTO dialog_seeks VALUES ('alt'); CREATE TABLE reports (id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('entry','seek','match')), ref_id TEXT NOT NULL, reason TEXT NOT NULL, title TEXT NOT NULL, excerpt TEXT NOT NULL, day TEXT NOT NULL); INSERT INTO reports VALUES ('r','entry','e','x','t','a','2026-01-01')"); old.close();
   const now = openDb(file);
-  assert.equal(now.prepare("SELECT app FROM dialog_seeks").get()!.app, "begegnung"); now.close(); rmSync(dir, { recursive: true });
+  assert.equal(now.prepare("SELECT app FROM dialog_seeks").get()!.app, "begegnung");
+  now.exec("INSERT INTO reports VALUES ('m','model','e','x','t','a','2026-01-01')"); assert.equal(now.prepare("SELECT count(*) AS n FROM reports").get()!.n, 2); now.close(); rmSync(dir, { recursive: true });
 });
 
 test("Suche: Teilwörter, kurze Begriffe und Sonderzeichen", async () => {

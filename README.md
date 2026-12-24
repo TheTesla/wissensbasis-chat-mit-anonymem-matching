@@ -131,7 +131,9 @@ Claude entwirft im Chat animierte 3D-Modelle, der Server rendert sie mit [xyzcad
 - **Ablauf:** Claude prüft seinen Entwurf an zwei Vorschaubildern und korrigiert ihn. Dann erscheint eine Karte, und der Nutzer startet das Rendern. Das Modell lässt sich dort ansehen und ändern.
 - **Einrichtung:** Rust und ffmpeg (mit libx264 und libvpx) installieren, dann `npm run build:renderer`. Das fertige Programm `renderer/target/release/wissensnetz-renderer` lässt sich auch auf einem anderen Rechner gleicher Bauart bauen; `VIDEO_RENDERER` nennt den Pfad. Ohne Renderer meldet die App, dass sie nicht eingerichtet ist.
 - **Sicherheit:** Szenen bestehen nur aus mathematischen Formeln, die ein eigener kleiner Auswerter berechnet (`renderer/src/expr.rs`). Programmcode wird nie ausgeführt. Rechenaufwand, Speicher und Laufzeit sind begrenzt, und es läuft immer nur ein Video zugleich.
-- **Privatsphäre:** Der Server löscht seine Zwischendateien sofort. Das Modell liegt im Browser, das Video nur bis zum Neuladen der Seite, wenn man es nicht herunterlädt.
+- **3D-Druck:** Zu jedem Zeitpunkt der Animation lässt sich eine STL-Datei laden, mit Angabe von Größe, Volumen und ob die Oberfläche geschlossen ist. Hat sie Lücken, versucht der Renderer es mit leicht versetztem Raster erneut.
+- **Galerie:** Nutzer veröffentlichen Modelle ohne Namen zur freien Nutzung (CC0 1.0). Wie bei anderen anonymen Beiträgen speichert der Server nur den Hash eines eigenen Schlüssels, löschen kann nur dessen Besitzer. Das Vorschaubild rendert der Server aus den Formeln, fremde Bilder lassen sich nicht hochladen. Das Video entsteht beim ersten Ansehen und wird mit dem Modell gespeichert. Modelle erscheinen sofort und lassen sich melden.
+- **Privatsphäre:** Außerhalb der Galerie löscht der Server seine Zwischendateien sofort. Das Modell liegt im Browser, das Video nur bis zum Neuladen der Seite, wenn man es nicht herunterlädt.
 - **Grenze von xyzcadrs:** Gezeichnet wird nur ein zusammenhängender Körper, ohne Schattenwurf und Beschriftung.
 
 Ein Reverse Proxy muss Antworten bis etwa drei Minuten abwarten. Der Stand von xyzcadrs ist in `renderer/Cargo.toml` festgelegt.
@@ -176,6 +178,8 @@ Die Weboberfläche nutzt dieselbe API. Konto-Aufrufe senden `Authorization: Bear
 | `GET /api/events`, `DELETE …/:id`; `POST /api/orgs/:id/events`; `GET /api/moderation/events`, `POST …/:id` | Veranstaltungen, Freigabe mit `{approve}` |
 | `POST /api/anon/listings` | Angebot oder Gesuch abgleichen |
 | `POST /api/video` | `{scene, format}`, antwortet mit dem Video (`mp4` oder `webm`) |
+| `POST /api/stl` | `{scene, at}`, antwortet mit der STL-Datei; Kennwerte im Header `X-Model-Info` |
+| `GET /api/gallery?q=&before=`, `…/:id`, `…/:id/video?format=`; `POST …/:id/report`; `POST /api/anon/models`, `DELETE …/:id` | Galerie |
 | `POST /api/food/recommend`; `GET`, `PUT`, `DELETE /api/orgs/:id/food`; `GET /api/moderation/food`, `POST …/:org` | Abnehmer für übriges Essen |
 | `GET /api/evaluation`, `POST …/feedback`; `POST /api/anon/matches/:id/rating`; `POST /api/moderation/level` | Auswertung und Anpassung |
 | `GET /api/dialogs`; `POST /api/anon/dialogs` | Dialog-Gesuche |
@@ -195,6 +199,7 @@ Die Weboberfläche nutzt dieselbe API. Konto-Aufrufe senden `Authorization: Bear
 - Passwort-Rücksetzung; derzeit gibt es keine.
 - Unabhängige Prüfung der Verschlüsselung (`public/e2e.js`), bevor sich gefährdete Personen darauf verlassen.
 - Oberfläche in weiteren Sprachen; derzeit gibt es sie nur auf Deutsch.
+- Prüfung der Galerie auf Waffenteile und fremde Rechte; bisher helfen nur Meldungen.
 - Schutz vor Anwerbung, Ausspähung und Propaganda durch staatliche Stellen.
 - Benachrichtigung außerhalb der geöffneten App (Push); derzeit fragt der Browser alle 10 Sekunden nach.
 

@@ -7,7 +7,7 @@ import { ENTRY_COLS, EVENTS, VISIBLE, getEntry, openDb, searchEntries, upcomingE
 import { APPS, AppError, COMMUNITIES, findApp } from "./apps.ts";
 import { rateDialog, rateSuggestion, report as evaluation, setLevel } from "./evaluation.ts";
 import { TAKER_GROUPS, addListing, purgeListings, recommendTakers } from "./reuse.ts";
-import { FORMATS, Scene, SceneError, renderVideo, videoAvailable } from "./video.ts";
+import { FORMATS, Scene, SceneError, previewScene, renderStl, renderVideo, videoAvailable } from "./video.ts";
 import { PUBLIC_KEY, SEALED, openReported } from "./e2e.ts";
 import { COUNTRIES, borderTitle, judgeTension, linkBorders, tensions } from "./peace.ts";
 import { anonymize, assessTensions, chat, claudeError, translate } from "./claude.ts";
@@ -39,7 +39,7 @@ export function createApp(dbPath: string) {
   const app = express();
   const moderators = (process.env.MODERATORS || "").toLowerCase().split(",").map((s) => s.trim()).filter(Boolean);
   const Reason = z.object({ reason: text(500) });
-  const report = (kind: "entry" | "seek" | "match", ref: string, reason: string, title: string, excerpt: string) =>
+  const report = (kind: "entry" | "seek" | "match" | "model", ref: string, reason: string, title: string, excerpt: string) =>
     db.prepare("INSERT INTO reports VALUES (?, ?, ?, ?, ?, ?, ?)").run(randomUUID(), kind, ref, reason, title, excerpt.slice(0, 20_000), today());
   const researchLimit = Number(process.env.RESEARCH_DAILY_LIMIT || 20);
   const dailyLimit = Number(process.env.DAILY_LIMIT || 100);
@@ -135,6 +135,23 @@ export function createApp(dbPath: string) {
   anon.delete("/entries/:id", (req, res) => {
     if (!db.prepare("DELETE FROM entries WHERE id = ? AND key_hash = ?").run(req.params.id, res.locals.key).changes)
       throw new HttpError(404, "Nicht gefunden.");
+    res.status(204).end();
+  });
+  const needsRenderer = () => { if (!videoAvailable()) throw new HttpError(409, "Der Betreiber hat das Rendern nicht eingerichtet."); };
+  const renderError = (e: unknown) => new HttpError(e instanceof SceneError ? 400 : 503, (e as Error).message);
+  anon.post("/models", async (req, res) => {
+    const b = z.object({ title: text(80), description: z.string().trim().max(1000), scene: Scene, free: z.literal(true) }).parse(req.body);
+    needsRenderer();
+    redeemTicket(req.body.ticket, "publish");
+    let image: string;
+    try { [image] = await previewScene(b.scene, AbortSignal.timeout(300_000)); } catch (e) { throw renderError(e); }
+    const id = randomUUID();
+    db.prepare("INSERT INTO models (id, key_hash, title, description, scene, image, day) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(id, res.locals.key, b.title, b.description, JSON.stringify(b.scene), image, today());
+    res.status(201).json({ id });
+  });
+  anon.delete("/models/:id", (req, res) => {
+    if (!db.prepare("DELETE FROM models WHERE id = ? AND key_hash = ?").run(req.params.id, res.locals.key).changes) throw new HttpError(404, "Nicht gefunden.");
     res.status(204).end();
   });
   anon.post("/seeks", (req, res) => {
@@ -434,12 +451,12 @@ export function createApp(dbPath: string) {
   app.get("/api/moderation/reports", (_req, res) => { res.json(db.prepare("SELECT * FROM reports ORDER BY day, id").all()); });
   app.post("/api/moderation/reports/:id", (req, res) => {
     const { remove } = z.object({ remove: z.boolean() }).parse(req.body);
-    const r = db.prepare("SELECT kind, ref_id FROM reports WHERE id = ?").get(req.params.id) as { kind: "entry" | "seek" | "match"; ref_id: string } | undefined;
+    const r = db.prepare("SELECT kind, ref_id FROM reports WHERE id = ?").get(req.params.id) as { kind: "entry" | "seek" | "match" | "model"; ref_id: string } | undefined;
     if (!r) throw new HttpError(404, "Die Meldung ist schon erledigt.");
     if (remove) {
       if (r.kind === "entry") db.prepare("INSERT OR IGNORE INTO removed_research SELECT title FROM entries WHERE id = ? AND id IN (SELECT entry_id FROM research)").run(r.ref_id);
       // Nur weiterhin öffentliche Einträge: Private gehen die Moderation nichts an.
-      db.prepare({ entry: "DELETE FROM entries WHERE id = ? AND scope = 'public'", seek: "DELETE FROM seeks WHERE id = ?", match: "DELETE FROM matches WHERE id = ?" }[r.kind]).run(r.ref_id);
+      db.prepare({ entry: "DELETE FROM entries WHERE id = ? AND scope = 'public'", seek: "DELETE FROM seeks WHERE id = ?", match: "DELETE FROM matches WHERE id = ?", model: "DELETE FROM models WHERE id = ?" }[r.kind]).run(r.ref_id);
     }
     db.prepare("DELETE FROM reports WHERE kind = ? AND ref_id = ?").run(r.kind, r.ref_id);
     res.status(204).end();
@@ -558,14 +575,63 @@ export function createApp(dbPath: string) {
   });
 
   // ---------- 3D-Video ----------
+  const spendRender = (user: string) => { needsRenderer(); limit(`video:${user}`, Number(process.env.VIDEO_DAILY_LIMIT || 20), DAY); };
+  const abortOnClose = (res: Response) => { const abort = new AbortController(); res.on("close", () => abort.abort()); return abort; };
   app.post("/api/video", async (req, res) => {
     const { scene, format } = z.object({ scene: Scene, format: z.enum(Object.keys(FORMATS) as (keyof typeof FORMATS)[]) }).parse(req.body);
-    if (!videoAvailable()) throw new HttpError(409, "Der Betreiber hat das Rendern von Videos nicht eingerichtet.");
-    limit(`video:${res.locals.user}`, Number(process.env.VIDEO_DAILY_LIMIT || 20), DAY);
-    const abort = new AbortController();
-    res.on("close", () => abort.abort());
+    spendRender(res.locals.user);
+    const abort = abortOnClose(res);
     try { res.type(FORMATS[format]).send(await renderVideo(scene, format, abort.signal)); }
-    catch (e) { if (!abort.signal.aborted) throw new HttpError(e instanceof SceneError ? 400 : 503, (e as Error).message); }
+    catch (e) { if (!abort.signal.aborted) throw renderError(e); }
+  });
+  app.post("/api/stl", async (req, res) => {
+    const { scene, at } = z.object({ scene: Scene, at: z.number().min(0).max(12) }).parse(req.body);
+    spendRender(res.locals.user);
+    const abort = abortOnClose(res);
+    try {
+      const { info, file } = await renderStl(scene, at, abort.signal);
+      res.set("X-Model-Info", JSON.stringify(info)).type("model/stl").send(file);
+    } catch (e) { if (!abort.signal.aborted) throw renderError(e); }
+  });
+
+  // ---------- Galerie ----------
+  const modelById = (id: string) => {
+    const m = db.prepare("SELECT id, title, description, scene, image, day FROM models WHERE id = ?").get(id) as { id: string; title: string; description: string; scene: string; image: string; day: string } | undefined;
+    if (!m) throw new HttpError(404, "Dieses Modell gibt es nicht mehr.");
+    return { ...m, scene: JSON.parse(m.scene) as Scene };
+  };
+  app.get("/api/gallery", (req, res) => {
+    const { q, before } = z.object({ q: z.string().max(100).default(""), before: z.coerce.number().int().positive().default(Number.MAX_SAFE_INTEGER) }).parse(req.query);
+    res.json(db.prepare("SELECT n, id, title, image, day FROM models WHERE n < ? AND instr(lower(title || ' ' || description), lower(?)) > 0 ORDER BY n DESC LIMIT 12").all(before, q.trim()));
+  });
+  app.get("/api/gallery/:id", (req, res) => { res.json(modelById(req.params.id)); });
+  // Jedes Galerie-Video wird nur einmal gerendert, auch wenn mehrere es gleichzeitig zum ersten Mal ansehen.
+  const rendering = new Map<string, Promise<Uint8Array>>();
+  app.get("/api/gallery/:id/video", async (req, res) => {
+    const { format } = z.object({ format: z.enum(Object.keys(FORMATS) as (keyof typeof FORMATS)[]) }).parse(req.query);
+    const { id, scene } = modelById(req.params.id), slot = `${id}.${format}`;
+    let data = db.prepare("SELECT data FROM model_videos WHERE model_id = ? AND format = ?").get(id, format)?.data as Uint8Array | undefined;
+    if (!data) {
+      let job = rendering.get(slot);
+      if (!job) {
+        spendRender(res.locals.user);
+        job = renderVideo(scene, format, AbortSignal.timeout(900_000)).then((v) => {
+          // Wurde das Modell inzwischen gelöscht, speichert dies nichts mehr.
+          db.prepare("INSERT OR IGNORE INTO model_videos SELECT id, ?, ? FROM models WHERE id = ?").run(format, v, id);
+          return v;
+        }).finally(() => rendering.delete(slot));
+        rendering.set(slot, job);
+      }
+      try { data = await job; } catch (e) { throw renderError(e); }
+    }
+    res.type(FORMATS[format]).send(Buffer.from(data));
+  });
+  app.post("/api/gallery/:id/report", (req, res) => {
+    const { reason } = Reason.parse(req.body);
+    const m = modelById(req.params.id);
+    limit(`report:${res.locals.user}`, 20, DAY);
+    report("model", m.id, reason, m.title, `${m.description}\n\n${JSON.stringify(m.scene, null, 1)}`);
+    res.status(201).end();
   });
 
   // ---------- Apps ----------
