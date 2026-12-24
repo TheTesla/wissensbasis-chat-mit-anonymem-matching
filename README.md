@@ -14,6 +14,8 @@ cp .env.example .env
 ant auth login      # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
 npm start           # http://127.0.0.1:3000
 
+npm run build:renderer   # optional, für 3D-Videos: braucht Rust und ffmpeg
+
 npm test && npm run typecheck
 ```
 
@@ -122,6 +124,18 @@ Schont Ressourcen, indem Dinge und Essen weitergegeben statt weggeworfen werden.
 
 **Vor dem Start:** Lebensmittelhygiene und Haftung mit den Stellen klären. Verkauf ist nicht vorgesehen. Verbotene oder zurückgerufene Waren filtert bisher niemand automatisch.
 
+### 3D-Video
+
+Claude entwirft im Chat animierte 3D-Modelle, der Server rendert sie mit [xyzcadrs](https://github.com/TheTesla/xyzcadrs) zu kurzen Videos (1280 × 720, 25 Bilder je Sekunde, höchstens 12 Sekunden).
+
+- **Ablauf:** Claude prüft seinen Entwurf an zwei Vorschaubildern und korrigiert ihn. Dann erscheint eine Karte, und der Nutzer startet das Rendern. Das Modell lässt sich dort ansehen und ändern.
+- **Einrichtung:** Rust und ffmpeg (mit libx264 und libvpx) installieren, dann `npm run build:renderer`. Das fertige Programm `renderer/target/release/wissensnetz-renderer` lässt sich auch auf einem anderen Rechner gleicher Bauart bauen; `VIDEO_RENDERER` nennt den Pfad. Ohne Renderer meldet die App, dass sie nicht eingerichtet ist.
+- **Sicherheit:** Szenen bestehen nur aus mathematischen Formeln, die ein eigener kleiner Auswerter berechnet (`renderer/src/expr.rs`). Programmcode wird nie ausgeführt. Rechenaufwand, Speicher und Laufzeit sind begrenzt, und es läuft immer nur ein Video zugleich.
+- **Privatsphäre:** Der Server löscht seine Zwischendateien sofort. Das Modell liegt im Browser, das Video nur bis zum Neuladen der Seite, wenn man es nicht herunterlädt.
+- **Grenze von xyzcadrs:** Gezeichnet wird nur ein zusammenhängender Körper, ohne Schattenwurf und Beschriftung.
+
+Ein Reverse Proxy muss Antworten bis etwa drei Minuten abwarten. Der Stand von xyzcadrs ist in `renderer/Cargo.toml` festgelegt.
+
 ## Melden und Moderation
 
 Öffentliche Einträge, Gesuche und Kontakt-Chats lassen sich melden. Wer meldet, wird nicht gespeichert. Konten aus `MODERATORS` sehen die Meldungen und können Inhalte entfernen. Einen Kontakt-Chat kann die Moderation nur lesen, soweit die meldende Person Nachrichten dafür entschlüsselt und mitschickt. Entfernte Rechercheartikel legt die Automatik unter demselben Titel nicht wieder an.
@@ -161,6 +175,7 @@ Die Weboberfläche nutzt dieselbe API. Konto-Aufrufe senden `Authorization: Bear
 | `GET /api/moderation/reports`; `POST …/:id` | Moderation, `{remove}` |
 | `GET /api/events`, `DELETE …/:id`; `POST /api/orgs/:id/events`; `GET /api/moderation/events`, `POST …/:id` | Veranstaltungen, Freigabe mit `{approve}` |
 | `POST /api/anon/listings` | Angebot oder Gesuch abgleichen |
+| `POST /api/video` | `{scene, format}`, antwortet mit dem Video (`mp4` oder `webm`) |
 | `POST /api/food/recommend`; `GET`, `PUT`, `DELETE /api/orgs/:id/food`; `GET /api/moderation/food`, `POST …/:org` | Abnehmer für übriges Essen |
 | `GET /api/evaluation`, `POST …/feedback`; `POST /api/anon/matches/:id/rating`; `POST /api/moderation/level` | Auswertung und Anpassung |
 | `GET /api/dialogs`; `POST /api/anon/dialogs` | Dialog-Gesuche |

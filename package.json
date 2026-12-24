@@ -10,7 +10,8 @@
     "start": "node --disable-warning=ExperimentalWarning src/main.ts",
     "demo": "node --disable-warning=ExperimentalWarning test/demo.ts",
     "test": "node --disable-warning=ExperimentalWarning --test test/*.test.ts",
-    "typecheck": "tsc"
+    "typecheck": "tsc",
+    "build:renderer": "cargo build --release --locked --manifest-path renderer/Cargo.toml"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.25.0",

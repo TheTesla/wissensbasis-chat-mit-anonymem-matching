@@ -35,7 +35,9 @@ export type EventsApp = Base & {
 };
 /** Inventar im Browser, anonymer Abgleich von Angebot und Gesuch, Abnehmer für übriges Essen. */
 export type ReuseApp = Base & { kind: "reuse"; nav: string; prompt: string };
-export type App = PostApp | EventsApp | ReuseApp;
+/** Animierte 3D-Modelle aus Formeln, gerendert mit xyzcadrs (video.ts). */
+export type VideoApp = Base & { kind: "video"; prompt: string };
+export type App = PostApp | EventsApp | ReuseApp | VideoApp;
 
 /** Fehler, dessen Text der Nutzer sehen darf. */
 export class AppError extends Error {}
@@ -146,6 +148,18 @@ export const APPS: App[] = [{
 - Ist keine Stelle eingetragen und steht web_research zur Verfügung, recherchiere allgemein, welche Stellen im Postleitzahlbereich übriges Essen von Veranstaltungen annehmen (etwa Tafeln, Foodsharing, Unterkünfte, Bahnhofsmission), mit öffentlichen Kontaktdaten und Bedingungen. Der grobe Postleitzahlbereich ist dafür als Ortsangabe erlaubt, die Veranstaltung selbst nicht nennen. Weise darauf hin, dass sich diese Stellen hier auch selbst eintragen können.
 - Weise bei Essen knapp auf durchgehende Kühlung hin und darauf, dass viele Stellen nichts annehmen, was offen am Buffet stand.
 - Vermute nie, dass jemand bedürftig ist.`,
+}, {
+  kind: "video", id: "video", name: "3D-Video",
+  tagline: "Claude entwirft animierte 3D-Modelle und macht daraus kurze Videos, zum Beispiel ein drehendes Zahnrad oder ein wachsendes Bauteil. Gerendert wird mit dem freien Programm xyzcadrs.",
+  permissions: ["Claude darf auf deinen Wunsch 3D-Modelle entwerfen und Vorschaubilder davon ansehen", "Gerendert wird auf unserem Server; Modell und Video werden dort nicht gespeichert", "Das Modell bleibt in deinem Browser, das Video nur, wenn du es herunterlädst"],
+  prompt: `Der Nutzer hat die App "3D-Video" installiert. Möchte er etwas als 3D-Modell oder Animation sehen, oder erklärt eine Animation seine Frage deutlich besser als Text, entwirf eine Szene.
+- Rufe preview_video auf und sieh dir die beiden Bilder genau an: Stimmen Form, Proportionen, Bewegung und Bildausschnitt? Verbessere und prüfe erneut, höchstens fünfmal. Rufe dann offer_video auf. Der Nutzer startet das Rendern selbst; behaupte nie, das Video sei schon fertig.
+- Formeln: + - * / % (immer positiv) ^, Vergleiche, && || !, Bedingung ? a : b, pi und die Funktionen sin cos tan asin acos atan atan2 sqrt abs min max hypot floor ceil round exp ln sign mod pow if. Winkel im Bogenmaß. Es gibt keine Schleifen; Wiederholungen gehen mit mod oder Symmetrie.
+- Körper sind Bedingungen, etwa hypot(x,y,z)<10 ? 1 : 0. Vereinigung mit ||, Schnitt mit &&, Abzug mit && !. Bewegung entsteht, indem Koordinaten oder Maße von t abhängen; zum Drehen um z: xr = x*cos(w)+y*sin(w), yr = -x*sin(w)+y*cos(w).
+- Nur ein zusammenhängender Körper wird gezeichnet. Verbinde Teile, etwa über eine Grundplatte. Strukturen unter etwa extent/30 werden unsauber.
+- z zeigt nach oben. Ruhige Bewegungen und eine langsame Kamera wirken am besten.
+- Zahlen und Maße aus der Wirklichkeit nur übernehmen, wenn du sie kennst; sonst sag, dass das Modell vereinfacht ist.
+- Bei Änderungswünschen geh von der Szene in der letzten App-Notiz aus.`,
 }];
 export const COMMUNITIES = APPS.filter((a) => a.kind === "events");
 

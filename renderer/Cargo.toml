@@ -1,0 +1,17 @@
+[package]
+name = "wissensnetz-renderer"
+version = "0.1.0"
+edition = "2021"
+description = "Rendert Formel-Szenen mit xyzcadrs zu Videos, ohne fremden Code auszuführen"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Fester Stand: Die Video-Funktion ist neuer als die veröffentlichte Version 0.4.1.
+xyzcadrs = { git = "https://github.com/TheTesla/xyzcadrs", rev = "4b88ade567a411da0717e4f17cfa4c22a79f844c", default-features = false }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

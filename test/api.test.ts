@@ -445,6 +445,31 @@ test("Menschen statt Fronten: Abgleich über Grenzen, geprüfte Lage, Übersetzu
   assert.equal((await tr(key())).status, 404, "nur für Beteiligte");
 });
 
+const { videoAvailable } = await import("../src/video.ts");
+test("3D-Video: Vorschau für Claude, Video für den Nutzer, nur Formeln", { skip: !videoAvailable() && "Renderer nicht gebaut (npm run build:renderer)" }, async () => {
+  const u = await user("zoe");
+  assert.ok((await u("GET", "/apps")).body.find((a: { id: string }) => a.id === "video").available);
+  const from = mock.requests.length;
+  const card = (await chat(u, "Zeig ein kaputtes Zahnrad", { apps: ["video"] })).find((e) => e.event === "proposal")!.data;
+  assert.equal(card.kind, "video");
+  const results = mock.requests.slice(from).flatMap((r) => r.messages).flatMap((m) => Array.isArray(m.content) ? m.content : []).filter((b) => b.type === "tool_result");
+  assert.ok(results.some((b) => String(b.content).includes("material: Wert erwartet")), "Claude erfährt den Fehler");
+  const images = results.find((b) => Array.isArray(b.content))!.content as { source: { data: string } }[];
+  assert.equal(images.length, 2); assert.ok(images[0].source.data.startsWith("iVBOR"), "PNG");
+  assert.ok(!(await chat(u, "Zeig ein Zahnrad")).some((e) => e.event === "proposal"), "nur mit App");
+
+  const { token } = (await call("POST", "/login", {}, { name: "zoe", password: "sehr-geheim-123" })).body;
+  const post = (scene: unknown, format = "mp4") => fetch(`${base}/video`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify({ scene, format }) });
+  const ok = await post(card.scene);
+  assert.equal(ok.status, 200); assert.equal(ok.headers.get("content-type"), "video/mp4");
+  assert.equal(Buffer.from(await ok.arrayBuffer()).subarray(4, 8).toString(), "ftyp");
+  for (const material of ["process.exit()", "import os", "0"]) assert.equal((await post({ ...card.scene, material })).status, 400);
+  assert.equal((await post(card.scene, "../x")).status, 400); assert.equal((await post({ ...card.scene, duration: 1000 })).status, 400);
+  assert.equal((await call("POST", "/video", {}, { scene: card.scene, format: "mp4" })).status, 401);
+  const { readdirSync } = await import("node:fs"), { tmpdir } = await import("node:os");
+  assert.ok(!readdirSync(tmpdir()).some((f) => f.startsWith("wissensnetz-video-")), "nichts bleibt liegen");
+});
+
 test("Ältere Datenbank wird ergänzt", async () => {
   const { openDb } = await import("../src/db.ts"), { DatabaseSync } = await import("node:sqlite");
   const { mkdtempSync, rmSync } = await import("node:fs"), { tmpdir } = await import("node:os"), { join } = await import("node:path");

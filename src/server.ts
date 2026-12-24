@@ -7,6 +7,7 @@ import { ENTRY_COLS, EVENTS, VISIBLE, getEntry, openDb, searchEntries, upcomingE
 import { APPS, AppError, COMMUNITIES, findApp } from "./apps.ts";
 import { rateDialog, rateSuggestion, report as evaluation, setLevel } from "./evaluation.ts";
 import { TAKER_GROUPS, addListing, purgeListings, recommendTakers } from "./reuse.ts";
+import { FORMATS, Scene, SceneError, renderVideo, videoAvailable } from "./video.ts";
 import { PUBLIC_KEY, SEALED, openReported } from "./e2e.ts";
 import { COUNTRIES, borderTitle, judgeTension, linkBorders, tensions } from "./peace.ts";
 import { anonymize, assessTensions, chat, claudeError, translate } from "./claude.ts";
@@ -75,7 +76,7 @@ export function createApp(dbPath: string) {
   app.use((_req, res, next) => {
     // Keine externen Bilder/Verbindungen: sonst könnten fremde Wiki-Inhalte Daten abfließen lassen.
     res.set({
-      "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+      "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
       "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
     });
     next();
@@ -556,10 +557,21 @@ export function createApp(dbPath: string) {
     res.status(204).end();
   });
 
+  // ---------- 3D-Video ----------
+  app.post("/api/video", async (req, res) => {
+    const { scene, format } = z.object({ scene: Scene, format: z.enum(Object.keys(FORMATS) as (keyof typeof FORMATS)[]) }).parse(req.body);
+    if (!videoAvailable()) throw new HttpError(409, "Der Betreiber hat das Rendern von Videos nicht eingerichtet.");
+    limit(`video:${res.locals.user}`, Number(process.env.VIDEO_DAILY_LIMIT || 20), DAY);
+    const abort = new AbortController();
+    res.on("close", () => abort.abort());
+    try { res.type(FORMATS[format]).send(await renderVideo(scene, format, abort.signal)); }
+    catch (e) { if (!abort.signal.aborted) throw new HttpError(e instanceof SceneError ? 400 : 503, (e as Error).message); }
+  });
+
   // ---------- Apps ----------
   app.get("/api/apps", (_req, res) => {
     res.json(APPS.map((app) => {
-      if (app.kind !== "post") { const { prompt: _p, ...a } = app; return a; }
+      if (app.kind !== "post") { const { prompt: _p, ...a } = app; return { ...a, ...(app.kind === "video" && { available: videoAvailable() }) }; }
       const { connector, ...a } = app;
       return { ...a, post: { label: a.post.label, maxLength: a.post.maxLength }, connectable: connector.configured() };
     }));

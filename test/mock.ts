@@ -40,6 +40,12 @@ function answer(b: Body) {
   const words = (q.match(/\p{L}{5,}/gu) ?? ["nichts"]).join(" ");
   if (/^ich suche/i.test(q) && has("propose_contact_seek") && !result("propose_contact_seek"))
     return call("propose_contact_seek", { topic: q.replace(/^ich suche /i, "").slice(0, 80), description: q });
+  if (/zahnrad/i.test(q) && has("preview_video")) {
+    const scene = { lets: [{ name: "r", expr: "hypot(x, y)" }, { name: "a", expr: "atan2(y, x) - t" }], material: /kaputt/i.test(q) && !result("preview_video") ? "r <" : "r > 4 && r < 20 + 2*sin(12*a) && abs(z) < 4 ? 1 : 0",
+      extent: 25, duration: 0.4, camera: { distance: "75", azimuth: "20*t", elevation: "40" }, colors: [{ material: 1, rgb: "#d98e2b" }] };
+    if (!done.some((x) => x.type === "tool_result" && Array.isArray(x.content))) return call("preview_video", scene);
+    if (!result("offer_video")) return call("offer_video", { title: "Zahnrad" });
+  }
   if (/bohrmaschine/i.test(q) && has("note_item") && !result("note_item"))
     return call("note_item", { name: "Bohrmaschine", status: /brauche keine/i.test(q) ? "abzugeben" : "behalten", keywords: "Bohrer Schlagbohrmaschine" });
   if (/sommerfest/i.test(q) && has("note_plan") && !result("note_plan"))

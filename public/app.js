@@ -148,7 +148,7 @@ function viewChat(root) {
   log.scrollTop = log.scrollHeight;
 }
 /** Karten sind für Claude sonst unsichtbar; ohne diese Notizen könnte es Entwürfe nicht überarbeiten. */
-const forClaude = (m) => [m.content, ...(m.cards ?? []).map((k) => k.kind === "draft" ? `<app-notiz>Entwurf (${k.app_id}${k.done ? ", " + k.done : ""}):\n${k.text}</app-notiz>`
+const forClaude = (m) => [m.content, ...(m.cards ?? []).map((k) => k.kind === "video" ? `<app-notiz>3D-Video „${k.title}“, Szene:\n${JSON.stringify(k.scene)}</app-notiz>` : k.kind === "draft" ? `<app-notiz>Entwurf (${k.app_id}${k.done ? ", " + k.done : ""}):\n${k.text}</app-notiz>`
   : k.kind === "post" ? `<app-notiz>Beitrag vorgeschlagen: ${k.topic}${k.done ? ` (${k.done})` : ""}</app-notiz>` : k.kind === "event" ? `<app-notiz>Veranstaltung vorgeschlagen: ${k.title}</app-notiz>` : "")].filter(Boolean).join("\n\n");
 async function send(text) {
   let c = conv();
@@ -235,6 +235,7 @@ function card(c) {
     c.done ? h("p", { className: "muted" }, c.done) : h("div", { className: "row" }, [["Guter Vorschlag", true], ["Passt nicht", false]].map(([t, helpful]) =>
       h("button", { onclick: act(async () => { await api("POST", "/evaluation/feedback", { app: c.app, helpful }); done("Danke. Deine Antwort fließt nur anonym in die Auswertung ein."); }) }, t))));
   if (c.kind === "draft") return draftCard(c, done);
+  if (c.kind === "video") return videoCard(c);
   if (c.kind === "entry") return box(`Wiki-Vorschlag: ${c.title}`, markdown(c.body), h("button", { className: "primary", onclick: () => editEntry({ title: c.title, body: c.body, scope: "user" }, () => done("Gespeichert")) }, "Prüfen und speichern"));
   if (c.kind === "profile") return box("Für dein Profil merken?", h("p", {}, c.text), h("button", { className: "primary", onclick: () => { addNote(c.text); done("Lokal gespeichert"); } }, "Merken"));
   if (c.kind === "seek") return box(`Kontaktgesuch: ${c.topic}`, h("p", {}, c.description), h("button", { className: "primary", onclick: () => editSeek(c, () => done("Veröffentlicht")) }, "Prüfen und veröffentlichen"));
@@ -561,6 +562,7 @@ function viewApps(root) {
       const set = (v) => { v ? (store.data.apps[a.id] = v) : delete store.data.apps[a.id]; store.save(); render(); };
       return h("div", { className: "item", id: `app-${a.id}` }, h("strong", {}, a.name), inst && h("span", { className: "badge match" }, con ? `Verbunden als ${con.name}` : "Installiert"), h("p", {}, a.tagline),
         h("ul", {}, a.permissions.map((p) => h("li", {}, p))),
+        a.available === false && h("p", { className: "notice" }, "Das Rendern ist auf diesem Server nicht eingerichtet."),
         post && inst && !a.connectable && h("p", { className: "muted" }, `Direktes Veröffentlichen ist auf diesem Server nicht eingerichtet. Entwürfe kannst du kopieren und bei ${a.name} einfügen.`),
         con && h("p", { className: "muted" }, `Zugang gültig bis ${new Date(con.expires).toLocaleDateString("de")}. Endgültig entziehen kannst du ihn in den Einstellungen von ${a.name}.`),
         h("div", { className: "row" }, !inst && h("button", { className: "primary", onclick: () => set({}) }, "Installieren"),
@@ -568,7 +570,7 @@ function viewApps(root) {
             const state = store.newKey(); sessionStorage.setItem("app-state", state);
             location.href = (await api("POST", `/apps/${a.id}/authorize`, { state })).url;
           }) }, `Mit ${a.name} verbinden`),
-          con && h("button", { onclick: () => set({}) }, "Trennen"), inst && !post && h("button", { className: "primary", onclick: () => go(a.kind === "reuse" ? "inventory" : `events:${a.id}`) }, "Öffnen"), inst && h("button", { onclick: act(async () => {
+          con && h("button", { onclick: () => set({}) }, "Trennen"), inst && !post && a.kind !== "video" && h("button", { className: "primary", onclick: () => go(a.kind === "reuse" ? "inventory" : `events:${a.id}`) }, "Öffnen"), inst && h("button", { onclick: act(async () => {
             // Ohne die App sähe der Nutzer seine laufenden Angebote nicht mehr, also vorher zurückziehen.
             if (a.kind === "reuse") { for (const it of store.data.inventory) await relist(it); await poll(); }
             set(null);
@@ -667,6 +669,37 @@ function editEvent(o) {
     field("Beschreibung", h("textarea", { name: "body", rows: 5, required: true, maxLength: 3000 })), field("Link zur Anmeldung (optional)", h("input", { name: "url", type: "url", maxLength: 500 })),
     store.data.apps.weitergeben && field("Übrige Portionen Essen, geschätzt (optional)", h("input", { name: "food", type: "number", min: 1, max: 10000 }), "Bleibt in deinem Browser. Du bekommst vorab Empfehlungen, wer Übriges abnimmt."),
     h("div", { className: "row" }, h("button", { className: "primary" }, "Einreichen"))));
+}
+
+// ---------- 3D-Video ----------
+/** Fertige Videos, nur bis zum Neuladen der Seite. */
+const videos = new Map();
+function videoCard(c) {
+  const out = h("div");
+  const show = () => {
+    const v = videos.get(c.id);
+    if (!v) return;
+    const el = h("video", { src: v.url, controls: true, loop: true, muted: true, autoplay: true, playsInline: true });
+    out.replaceChildren(el, h("div", { className: "row" }, h("a", { href: v.url, download: `${c.title.replace(/[^\p{L}\p{N} _-]/gu, "")}.${v.format}` }, "Herunterladen")));
+  };
+  const edit = h("textarea", { rows: 12, className: "mono", "aria-label": "Modell als JSON", value: JSON.stringify(c.scene, null, 2) });
+  show();
+  return h("section", { className: "card" }, h("h4", {}, c.title), out,
+    h("div", { className: "row" }, h("button", { className: "primary", onclick: act(async () => {
+      let scene;
+      try { scene = JSON.parse(edit.value); } catch { throw new Error("Das geänderte Modell ist kein gültiges JSON."); }
+      // Manche freien Browser spielen kein H.264 ab.
+      const format = document.createElement("video").canPlayType('video/mp4; codecs="avc1.640028"') ? "mp4" : "webm";
+      const old = videos.get(c.id);
+      out.replaceChildren(h("p", { className: "muted" }, "Das Video wird gerendert. Das dauert meist unter einer Minute."));
+      try {
+        const blob = await (await request("POST", "/video", { scene, format }, auth())).blob();
+        c.scene = scene; store.save();
+        if (old) URL.revokeObjectURL(old.url);
+        videos.set(c.id, { url: URL.createObjectURL(blob), format });
+      } finally { out.replaceChildren(); show(); }
+    }) }, "Video rendern")),
+    h("details", {}, h("summary", {}, "Modell ansehen und ändern"), edit));
 }
 
 // ---------- Weitergeben ----------
