@@ -7,6 +7,7 @@ import { ENTRY_COLS, EVENTS, VISIBLE, getEntry, openDb, searchEntries, upcomingE
 import { APPS, AppError, COMMUNITIES, findApp } from "./apps.ts";
 import { rateDialog, rateSuggestion, report as evaluation, setLevel } from "./evaluation.ts";
 import { TAKER_GROUPS, addListing, purgeListings, recommendTakers } from "./reuse.ts";
+import { PUBLIC_KEY, SEALED, openReported } from "./e2e.ts";
 import { COUNTRIES, borderTitle, judgeTension, linkBorders, tensions } from "./peace.ts";
 import { anonymize, assessTensions, chat, claudeError, translate } from "./claude.ts";
 
@@ -173,7 +174,7 @@ export function createApp(dbPath: string) {
 
   type Match = {
     id: string; guest_hash: string; guest_alias: string; seeker_ok: number | null; guest_ok: number | null;
-    key_hash: string; alias: string; topic: string; dialog: 0 | 1; listing: "offer" | "want" | null; counterpart: string | null;
+    seeker_pub: string | null; guest_pub: string | null; key_hash: string; alias: string; topic: string; dialog: 0 | 1; listing: "offer" | "want" | null; counterpart: string | null;
   };
   const MATCH = `SELECT m.*, s.key_hash, s.alias, s.title AS topic,
     EXISTS (SELECT 1 FROM dialog_seeks d WHERE d.seek_id = s.id) AS dialog,
@@ -190,6 +191,7 @@ export function createApp(dbPath: string) {
       mine: seeker ? m.seeker_ok : m.guest_ok,
       // Die Entscheidung der Gegenseite (auch ein Nein) wird nie preisgegeben, der Alias erst beim Match.
       other: matched ? (seeker ? m.guest_alias : m.alias) : null,
+      pub: seeker ? m.seeker_pub : m.guest_pub, peer: matched ? (seeker ? m.guest_pub : m.seeker_pub) : null,
     };
   };
   const ownMatch = (id: string, key: string) => {
@@ -214,10 +216,12 @@ export function createApp(dbPath: string) {
     res.json(rows.map((m) => view(m, k)));
   });
   anon.post("/matches/:id/decision", (req, res) => {
-    const { ok } = z.object({ ok: z.boolean() }).parse(req.body);
+    const b = z.discriminatedUnion("ok", [z.object({ ok: z.literal(true), pub: z.string().regex(PUBLIC_KEY) }), z.object({ ok: z.literal(false) })]).parse(req.body);
     const m = ownMatch(req.params.id, res.locals.key);
-    const col = m.key_hash === res.locals.key ? "seeker_ok" : "guest_ok";
-    db.prepare(`UPDATE matches SET ${col} = ? WHERE id = ?`).run(Number(ok), m.id);
+    const side = m.key_hash === res.locals.key ? "seeker" : "guest", matched = m.seeker_ok === 1 && m.guest_ok === 1;
+    db.prepare(`UPDATE matches SET ${side}_ok = ? WHERE id = ?`).run(Number(b.ok), m.id);
+    // Nach dem Match steht der Schlüssel fest, sonst würden vorhandene Nachrichten unlesbar.
+    if (b.ok) db.prepare(`UPDATE matches SET ${side}_pub = ${matched ? `coalesce(${side}_pub, ?)` : "?"} WHERE id = ?`).run(b.pub, m.id);
     res.json(view(ownMatch(m.id, res.locals.key), res.locals.key));
   });
   anon.delete("/matches/:id", (req, res) => {
@@ -237,16 +241,14 @@ export function createApp(dbPath: string) {
     res.json(rows.map((r) => ({ n: r.n, mine: Boolean(r.from_seeker) === seeker, body: r.body, sent: r.sent })));
   });
   anon.post("/matches/:id/translate", async (req, res) => {
-    const b = z.object({ n: z.int(), lang: z.string().regex(/^[a-z]{2,3}$/) }).parse(req.body);
-    const m = openMatch(req.params.id, res.locals.key);
-    const row = db.prepare("SELECT body FROM messages WHERE match_id = ? AND n = ?").get(m.id, b.n);
-    if (!row) throw new HttpError(404, "Die Nachricht ist nicht mehr vorhanden.");
+    const b = z.object({ text: text(4000), lang: z.string().regex(/^[a-z]{2,3}$/) }).parse(req.body);
+    openMatch(req.params.id, res.locals.key);
     limit(`translate:${res.locals.key}`, 100, DAY);
-    try { res.json({ text: await translate(row.body as string, b.lang) }); }
+    try { res.json({ text: await translate(b.text, b.lang) }); }
     catch (e) { logClaude(e); throw new HttpError(502, claudeError(e)); }
   });
   anon.post("/matches/:id/messages", (req, res) => {
-    const { body } = z.object({ body: text(4000) }).parse(req.body);
+    const { body } = z.object({ body: z.string().regex(SEALED, "Nachrichten werden nur verschlüsselt angenommen. Bitte die Seite neu laden.") }).parse(req.body);
     const m = openMatch(req.params.id, res.locals.key);
     limit(`msg:${res.locals.key}`, 60, 60_000);
     db.prepare("INSERT INTO messages (match_id, from_seeker, body, sent) VALUES (?, ?, ?, ?)")
@@ -264,14 +266,18 @@ export function createApp(dbPath: string) {
     rateDialog(db, dialog.app as string, rating);
     res.status(201).end();
   });
-  // Meldet einen Kontakt-Chat. Erst dadurch bekommt die Moderation den Verlauf zu sehen.
+  // Meldet einen Kontakt-Chat. Lesbar wird nur, wozu die meldende Person die Nachrichtenschlüssel mitschickt; gespeichert werden sie nicht.
   anon.post("/matches/:id/report", (req, res) => {
-    const { reason } = Reason.parse(req.body);
+    const { reason, keys } = Reason.extend({ keys: z.array(z.object({ n: z.int(), key: z.string().regex(/^[\w-]{43}$/) })).max(50).default([]) }).parse(req.body);
     limit(`report:${res.locals.key}`, 5, DAY);
     const m = ownMatch(req.params.id, res.locals.key);
     const reporter = m.key_hash === res.locals.key ? 1 : 0;
-    const log = db.prepare("SELECT from_seeker, body FROM (SELECT * FROM messages WHERE match_id = ? ORDER BY n DESC LIMIT 50) ORDER BY n").all(m.id);
-    report("match", m.id, reason, m.topic, log.map((r) => `${r.from_seeker === reporter ? "Meldende Person" : "Gemeldete Person"}: ${r.body}`).join("\n"));
+    const get = db.prepare("SELECT from_seeker, body FROM messages WHERE match_id = ? AND n = ?");
+    const log = keys.sort((x, y) => x.n - y.n).flatMap(({ n, key }) => {
+      const r = get.get(m.id, n);
+      return r ? [`${r.from_seeker === reporter ? "Meldende Person" : "Gemeldete Person"}: ${openReported(r.body as string, key) ?? "[nicht lesbar]"}`] : [];
+    });
+    report("match", m.id, reason, m.topic, log.join("\n") || "Ohne Chatverlauf gemeldet.");
     res.status(201).end();
   });
 

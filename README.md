@@ -97,7 +97,7 @@ Der Zweck steht offen in der App, und sie wirkt nur bei Nutzern, die sie selbst 
 - **Lagebewertung:** Claude wertet etwa alle 30 Tage (`TENSION_DAYS`) öffentliche Quellen aus und stuft höchstens 15 Länderpaare als angespannt, ernste Krise oder bewaffneten Konflikt ein. Sichtbar und wirksam wird das erst nach Freigabe durch die Moderation und verfällt nach 120 Tagen. Paare ohne wirklich aufgerufene Quelle werden verworfen.
 - **Keine Prozentwerte:** Sie täuschten eine Genauigkeit vor, die es bei Kriegen nicht gibt.
 - **Übersetzung:** Auf Knopfdruck übersetzt Claude einzelne Nachrichten. Der Server speichert die Übersetzung nicht.
-- **Gefahr:** In manchen Ländern wird Kontakt zu Bürgern eines verfeindeten Landes verfolgt. Die App warnt davor, schützt aber nicht: Der Betreiber kann Chats lesen, und der Abruf der Seite ist für Überwacher sichtbar. Vor einem Einsatz in solchen Ländern mit einer Organisation für digitale Sicherheit prüfen.
+- **Gefahr:** In manchen Ländern wird Kontakt zu Bürgern eines verfeindeten Landes verfolgt. Die App warnt davor, schützt aber nicht: Chatinhalte sind verschlüsselt, aber der Abruf der Seite ist für Überwacher sichtbar, und die Verschlüsselung hat Grenzen (siehe unten). Vor einem Einsatz in solchen Ländern mit einer Organisation für digitale Sicherheit prüfen.
 
 #### Auswertung und Anpassung
 
@@ -124,7 +124,7 @@ Schont Ressourcen, indem Dinge und Essen weitergegeben statt weggeworfen werden.
 
 ## Melden und Moderation
 
-Öffentliche Einträge, Gesuche und Kontakt-Chats lassen sich melden. Wer meldet, wird nicht gespeichert. Konten aus `MODERATORS` sehen die Meldungen und können Inhalte entfernen. Einen Kontakt-Chat sieht die Moderation erst, wenn eine der beiden Personen ihn meldet. Entfernte Rechercheartikel legt die Automatik unter demselben Titel nicht wieder an.
+Öffentliche Einträge, Gesuche und Kontakt-Chats lassen sich melden. Wer meldet, wird nicht gespeichert. Konten aus `MODERATORS` sehen die Meldungen und können Inhalte entfernen. Einen Kontakt-Chat kann die Moderation nur lesen, soweit die meldende Person Nachrichten dafür entschlüsselt und mitschickt. Entfernte Rechercheartikel legt die Automatik unter demselben Titel nicht wieder an.
 
 ## Kontaktablauf
 
@@ -132,6 +132,17 @@ Schont Ressourcen, indem Dinge und Essen weitergegeben statt weggeworfen werden.
 2. B hat „Kontaktvorschläge“ eingeschaltet (Voreinstellung: aus) und spricht das Thema an. Claude sucht passende Gesuche und beurteilt, ob sie wirklich passen.
 3. B sieht eine Karte. A erfährt nur, dass das Thema angesprochen wurde.
 4. Stimmen beide zu, entsteht ein Match mit Chat. Eine Ablehnung wird der anderen Seite nicht angezeigt.
+
+## Verschlüsselung der Kontakt-Chats
+
+Kontakt-Chats sind Ende-zu-Ende-verschlüsselt. Der Server nimmt nur verschlüsselte Nachrichten an.
+
+- **Verfahren:** Je Kontakt erzeugt jeder Browser bei der Zustimmung ein eigenes Schlüsselpaar (ECDH P-256). Daraus entsteht mit HKDF-SHA-256 für jede Nachricht ein eigener Schlüssel für AES-256-GCM. Private Schlüssel bleiben im Browser und in der verschlüsselten Sicherung.
+- **Schutz vor Austausch:** Der Browser merkt sich den Schlüssel der Gegenseite und bricht ab, wenn er sich ändert. Ob schon der erste echt war, zeigt nur der Vergleich des Sicherheitscodes auf einem anderen Weg.
+- **Melden:** Auf Wunsch schickt die meldende Person die Schlüssel der letzten 50 Nachrichten mit. Der Server öffnet damit die gespeicherten Nachrichten, fälschen lässt sich der Verlauf so nicht. Spätere Nachrichten bleiben verschlüsselt.
+- **Ausnahme Übersetzung:** Sie sendet die gewählte Nachricht unverschlüsselt an Server und Claude API.
+
+**Grenzen:** Der Server sieht weiterhin Zeitpunkte, ungefähre Länge und Anzeigenamen und kann Nachrichten zurückhalten. Er liefert auch das Programm aus: Ein bösartiger oder gehackter Betreiber könnte eine veränderte Seite ausliefern, die mitliest. Wer einen privaten Schlüssel erbeutet, kann damit auch frühere Nachrichten dieses Kontakts lesen, solange der Server sie noch hat. Der Browserspeicher selbst ist unverschlüsselt.
 
 ## API
 
@@ -154,10 +165,10 @@ Die Weboberfläche nutzt dieselbe API. Konto-Aufrufe senden `Authorization: Bear
 | `GET /api/evaluation`, `POST …/feedback`; `POST /api/anon/matches/:id/rating`; `POST /api/moderation/level` | Auswertung und Anpassung |
 | `GET /api/dialogs`; `POST /api/anon/dialogs` | Dialog-Gesuche |
 | `GET /api/tensions`; `GET /api/moderation/tensions`, `POST …/assess`, `POST …/:a/:b` | Lagebewertung, Freigabe mit `{approve}` |
-| `POST /api/anon/matches/:id/translate` | Nachricht `{n, lang}` übersetzen |
+| `POST /api/anon/matches/:id/translate` | Nachricht `{text, lang}` übersetzen |
 | `POST /api/tickets` | Ticket für anonymes Schreiben |
 | `POST /api/anon/entries`, `/seeks`, `/matches`; `DELETE …/:id` | Anonyme Beiträge, Gesuche, Treffer |
-| `GET /api/anon/matches`; `POST …/:id/decision`; `GET`, `POST …/:id/messages` | Treffer und Kontakt-Chat |
+| `GET /api/anon/matches`; `POST …/:id/decision` mit `{ok, pub}`; `GET`, `POST …/:id/messages` | Treffer und Kontakt-Chat |
 
 ## Vor dem Start
 
@@ -167,7 +178,7 @@ Die Weboberfläche nutzt dieselbe API. Konto-Aufrufe senden `Authorization: Bear
 - Altersgrenze, Beschwerdeweg und Fristen für Meldungen (Digital Services Act); Meldungen werden bisher nicht per E-Mail angekündigt.
 - Rollen in Organisationen und Prüfung ihrer Identität; derzeit darf jedes Mitglied alles, und jeder kann unter beliebigem Namen eine Organisation gründen.
 - Passwort-Rücksetzung; derzeit gibt es keine.
-- Ende-zu-Ende-Verschlüsselung der Kontakt-Chats, für „Menschen statt Fronten“ unverzichtbar.
+- Unabhängige Prüfung der Verschlüsselung (`public/e2e.js`), bevor sich gefährdete Personen darauf verlassen.
 - Oberfläche in weiteren Sprachen; derzeit gibt es sie nur auf Deutsch.
 - Schutz vor Anwerbung, Ausspähung und Propaganda durch staatliche Stellen.
 - Benachrichtigung außerhalb der geöffneten App (Push); derzeit fragt der Browser alle 10 Sekunden nach.

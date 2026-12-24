@@ -194,6 +194,9 @@ export function openDb(path: string) {
   for (const c of ["home", "wish"])
     if (!db.prepare("SELECT 1 FROM pragma_table_info('dialog_seeks') WHERE name = ?").get(c))
       db.exec(`ALTER TABLE dialog_seeks ADD COLUMN ${c} TEXT NOT NULL DEFAULT ''`);
+  // Öffentliche Schlüssel für die Ende-zu-Ende-Verschlüsselung.
+  for (const c of ["seeker_pub", "guest_pub"])
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('matches') WHERE name = ?").get(c)) db.exec(`ALTER TABLE matches ADD COLUMN ${c} TEXT`);
   // Beim Abgleich ist ein Eintrag oft selbst der Gast eines Treffers. Der muss mit ihm verschwinden, egal wer ihn löscht.
   db.exec(`CREATE TRIGGER IF NOT EXISTS seeks_guest_del AFTER DELETE ON seeks BEGIN
     DELETE FROM matches WHERE guest_hash = old.key_hash; END`);

@@ -13,7 +13,12 @@ export function save() {
   try { localStorage.setItem(slot, JSON.stringify(data)); }
   catch { throw new Error("Der lokale Speicher ist voll. Bitte alte Chats löschen."); }
 }
-export function wipe() { localStorage.removeItem(slot); data = empty(); }
+// Chat-Schlüssel stehen getrennt, damit ein zweiter Tab mit altem Stand sie nicht überschreibt.
+const allPairs = () => JSON.parse(localStorage.getItem(`${slot}:e2e`) ?? "{}");
+const savePairs = (p) => localStorage.setItem(`${slot}:e2e`, JSON.stringify(p));
+export const pairOf = (matchId) => allPairs()[matchId];
+export function setPair(matchId, pair) { const p = allPairs(); if (pair) p[matchId] = pair; else delete p[matchId]; savePairs(p); }
+export function wipe() { localStorage.removeItem(slot); localStorage.removeItem(`${slot}:e2e`); data = empty(); }
 
 const hex = (b) => [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
 export const newKey = () => hex(crypto.getRandomValues(new Uint8Array(32)));
@@ -26,7 +31,7 @@ async function derive(pass, salt, iterations) {
 }
 export async function exportBackup(pass) {
   const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
-  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await derive(pass, salt, ITER), new TextEncoder().encode(JSON.stringify({ ...data, apps: {} })));
+  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await derive(pass, salt, ITER), new TextEncoder().encode(JSON.stringify({ ...data, apps: {}, pairs: allPairs() })));
   return new Blob([salt, iv, ct], { type: "application/octet-stream" });
 }
 export async function importBackup(file, pass) {
@@ -44,5 +49,6 @@ export async function importBackup(file, pass) {
   data.keyring = merge(data.keyring, old.keyring, "id");
   data.seenSeeks = [...new Set([...data.seenSeeks, ...old.seenSeeks])];
   data.opened = [...new Set([...data.opened, ...(old.opened ?? [])])];
+  savePairs({ ...old.pairs, ...allPairs() });
   save();
 }

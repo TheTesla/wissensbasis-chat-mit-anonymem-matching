@@ -38,6 +38,14 @@ async function user(name: string) {
   assert.equal(r.status, 201);
   return (m: string, p: string, b?: unknown) => call(m, p, { authorization: `Bearer ${r.body.token}` }, b);
 }
+// Dieselbe Datei wie im Browser; deutet Fehler im Zusammenspiel mit src/e2e.ts an.
+const e2e = await import(new URL("../public/e2e.js", import.meta.url).href);
+/** Beide stimmen zu und tauschen öffentliche Schlüssel aus. */
+async function agree(id: string, a: string, b: string) {
+  const [pa, pb] = [await e2e.newPair(), await e2e.newPair()];
+  for (const [k, p] of [[a, pa], [b, pb]]) assert.equal((await anon(k, "POST", `/matches/${id}/decision`, { ok: true, pub: p.pub })).status, 200);
+  return { pa, pb, a: await e2e.session(id, pa, pb.pub), b: await e2e.session(id, pb, pa.pub) };
+}
 type User = Awaited<ReturnType<typeof user>>;
 const key = () => randomBytes(32).toString("hex");
 const anon = (k: string, m: string, p: string, b?: unknown) => call(m, "/anon" + p, { "x-anon-key": k }, b);
@@ -100,17 +108,30 @@ test("Kontakt: Thema angesprochen, beide zustimmen, Match, Unterhaltung", async 
 
   const m = await anon(gk, "POST", "/matches", { seek_id: hit.seek_id, ticket: hit.ticket, alias: "Wabe" });
   const list = async (k: string) => (await anon(k, "GET", "/matches")).body[0];
-  assert.deepEqual(await list(sk), { id: m.body.id, topic: "Hobbyimkerei", listing: null, dialog: false, role: "seeker", matched: false, mine: null, other: null });
+  assert.deepEqual(await list(sk), { id: m.body.id, topic: "Hobbyimkerei", listing: null, dialog: false, role: "seeker", matched: false, mine: null, other: null, pub: null, peer: null });
   const path = `/matches/${m.body.id}`;
   await anon(gk, "POST", `${path}/decision`, { ok: false });
   assert.deepEqual((await list(sk)).other, null, "Ablehnung bleibt verborgen");
-  await anon(gk, "POST", `${path}/decision`, { ok: true });
-  assert.equal((await anon(gk, "POST", `${path}/messages`, { body: "Hallo" })).status, 403);
-  await anon(sk, "POST", `${path}/decision`, { ok: true });
+  assert.equal((await anon(gk, "POST", `${path}/decision`, { ok: true })).status, 400, "Zustimmung nur mit Schlüssel");
+  const early = await e2e.newPair(), sealed = await (await e2e.session(m.body.id, early, early.pub)).seal("Hallo");
+  await anon(gk, "POST", `${path}/decision`, { ok: true, pub: early.pub });
+  assert.equal((await list(sk)).peer, null, "Schlüssel verrät die Zustimmung nicht");
+  assert.equal((await anon(gk, "POST", `${path}/messages`, { body: sealed })).status, 403);
+  const x = await agree(m.body.id, gk, sk), c = { pa: x.pb, pb: x.pa, a: x.b, b: x.a };
+  await anon(gk, "POST", `${path}/decision`, { ok: true, pub: early.pub });
+  assert.equal((await list(sk)).peer, c.pb.pub, "nach dem Match unveränderlich"); assert.equal((await list(gk)).peer, c.pa.pub);
   assert.equal((await list(sk)).other, "Wabe"); assert.equal((await list(gk)).other, "Biene");
-  assert.equal((await anon(gk, "POST", `${path}/messages`, { body: "Hallo" })).status, 201);
+  assert.equal((await anon(gk, "POST", `${path}/messages`, { body: "Hallo" })).status, 400, "Klartext wird abgelehnt");
+  const long = "ß€😀".repeat(1000);
+  for (const t of ["Hallo", long]) assert.equal((await anon(gk, "POST", `${path}/messages`, { body: await c.b.seal(t) })).status, 201);
+  assert.ok(!JSON.stringify(db.prepare("SELECT body FROM messages").all()).includes("Hallo"));
   const got = (await anon(sk, "GET", `${path}/messages`)).body;
-  assert.equal(got[0].body, "Hallo"); assert.equal(got[0].mine, false);
+  assert.equal(await c.a.open(got[0].body, got[0].mine), "Hallo"); assert.equal(got[0].mine, false);
+  assert.equal(await c.a.open(got[1].body, false), long);
+  assert.equal(await c.b.open(got[0].body, true), "Hallo", "eigene Nachrichten bleiben lesbar");
+  await assert.rejects(c.a.open(got[0].body, true), "falscher Absender"); await assert.rejects(c.a.open(got[0].body.slice(0, -4) + "AAAA", false), "verändert");
+  await assert.rejects((await e2e.session("anderer", c.pa, c.pb.pub)).open(got[0].body, false), "anderer Kontakt");
+  assert.equal(await e2e.safetyCode(c.pa.pub, c.pb.pub), await e2e.safetyCode(c.pb.pub, c.pa.pub));
   assert.equal((await anon(key(), "GET", `${path}/messages`)).status, 404);
   await anon(sk, "DELETE", path);
   assert.equal(db.prepare("SELECT count(*) AS n FROM messages").get()!.n, 0);
@@ -228,12 +249,17 @@ test("Melden und Moderation", async () => {
   const seek = (await anon(sk, "POST", "/seeks", { ticket: await ticket(u), topic: "Segelfliegen", description: "Suche Leute", alias: "S" })).body.id;
   const hit = (await chat(u, "Ich mag Segelfliegen", { contacts: true })).find((e) => e.event === "contact")!.data;
   const m = (await anon(gk, "POST", "/matches", { seek_id: seek, ticket: hit.ticket, alias: "G" })).body.id;
-  for (const k of [sk, gk]) await anon(k, "POST", `/matches/${m}/decision`, { ok: true });
-  await anon(gk, "POST", `/matches/${m}/messages`, { body: "Beleidigung" });
+  const c = await agree(m, sk, gk);
+  for (const t of ["Beleidigung", "Privates"]) await anon(gk, "POST", `/matches/${m}/messages`, { body: await c.b.seal(t) });
+  const [bad, other] = (await anon(sk, "GET", `/matches/${m}/messages`)).body;
   assert.equal((await anon(key(), "POST", `/matches/${m}/report`, { reason: "x" })).status, 404);
-  await anon(sk, "POST", `/matches/${m}/report`, { reason: "beleidigt mich" });
+  await anon(sk, "POST", `/matches/${m}/report`, { reason: "nur so" });
+  const plain = (await mod("GET", "/moderation/reports")).body[0];
+  assert.equal(plain.excerpt, "Ohne Chatverlauf gemeldet."); await mod("POST", `/moderation/reports/${plain.id}`, { remove: false });
+  const shown = await c.a.reveal(bad.body, false);
+  await anon(sk, "POST", `/matches/${m}/report`, { reason: "beleidigt mich", keys: [{ n: bad.n, key: shown }, { n: other.n, key: shown }] });
   const mr = (await mod("GET", "/moderation/reports")).body[0];
-  assert.equal(mr.excerpt, "Gemeldete Person: Beleidigung");
+  assert.equal(mr.excerpt, "Gemeldete Person: Beleidigung\nGemeldete Person: [nicht lesbar]", "ein Schlüssel öffnet nur seine Nachricht");
   await mod("POST", `/moderation/reports/${mr.id}`, { remove: true });
   assert.equal((await anon(gk, "GET", "/matches")).body.length, 0);
 });
@@ -304,7 +330,7 @@ test("Auswertung passt nur die Zurückhaltung an, in Grenzen und nachvollziehbar
   const m = (await anon(gk, "POST", "/matches", { seek_id: d.id, ticket: d.ticket, alias: "B" })).body.id;
   const rate = (k: string) => anon(k, "POST", `/matches/${m}/rating`, { rating: "good" });
   assert.equal((await rate(gk)).status, 403, "erst nach dem Match");
-  for (const k of [sk, gk]) await anon(k, "POST", `/matches/${m}/decision`, { ok: true });
+  await agree(m, sk, gk);
   assert.equal((await rate(gk)).status, 201); assert.equal((await rate(gk)).status, 409); assert.equal((await rate(sk)).status, 201);
 });
 
@@ -412,13 +438,11 @@ test("Menschen statt Fronten: Abgleich über Grenzen, geprüfte Lage, Übersetzu
   assert.ok(!(await of(closed.k)).some((m: { topic: string }) => m.topic.startsWith("Tuvalu"))); assert.equal((await of(same.k)).length, 0);
   const m = (await of(me.k)).find((x: { topic: string }) => x.topic.startsWith("Nauru"));
   assert.equal((await of(others[5].k)).find((x: { id: string }) => x.id === m.id).topic, "Tuvalu sucht andere Länder: Sport", "beide sehen das Gesuch der anderen Seite");
-  const tr = (k: string, n: number) => anon(k, "POST", `/matches/${m.id}/translate`, { n, lang: "uk" });
-  assert.equal((await tr(me.k, 1)).status, 403, "erst nach Match");
-  for (const k of [me.k, others[5].k]) await anon(k, "POST", `/matches/${m.id}/decision`, { ok: true });
-  await anon(others[5].k, "POST", `/matches/${m.id}/messages`, { body: "Hallo" });
-  const n = (await anon(me.k, "GET", `/matches/${m.id}/messages`)).body[0].n;
-  assert.equal((await tr(me.k, n)).body.text, "Übersetzt: Hallo"); assert.match(mock.requests.at(-1)!.system, /Ukrainisch/);
-  assert.equal((await tr(key(), n)).status, 404, "nur für Beteiligte");
+  const tr = (k: string) => anon(k, "POST", `/matches/${m.id}/translate`, { text: "Hallo", lang: "uk" });
+  assert.equal((await tr(me.k)).status, 403, "erst nach Match");
+  await agree(m.id, me.k, others[5].k);
+  assert.equal((await tr(me.k)).body.text, "Übersetzt: Hallo"); assert.match(mock.requests.at(-1)!.system, /Ukrainisch/);
+  assert.equal((await tr(key())).status, 404, "nur für Beteiligte");
 });
 
 test("Ältere Datenbank wird ergänzt", async () => {

@@ -1,6 +1,7 @@
 import { marked } from "/vendor/marked.js";
 import DOMPurify from "/vendor/purify.js";
 import * as store from "/store.js";
+import * as e2e from "./e2e.js";
 
 const $ = (s) => document.querySelector(s);
 const TOKEN = "wissensnetz-token";
@@ -390,7 +391,10 @@ async function poll() {
 async function decide(id, ok) {
   const key = matches.find((m) => m.id === id) ? keyOf(matches.find((m) => m.id === id)) : store.data.keyring.find((k) => k.id === id)?.key;
   if (!key) throw new Error("Der Kontakt existiert nicht mehr.");
-  await anon(key, "POST", `/matches/${id}/decision`, { ok }); await poll();
+  let pair = ok && store.pairOf(id);
+  // Erst sichern, dann senden: Ein Schlüssel, den nur der Server kennt, wäre verloren.
+  if (ok && !pair) store.setPair(id, (pair = await e2e.newPair()));
+  await anon(key, "POST", `/matches/${id}/decision`, ok ? { ok, pub: pair.pub } : { ok }); await poll();
 }
 function viewContacts(root) {
   const seeks = store.data.keyring.filter((k) => k.kind === "seek");
@@ -417,6 +421,7 @@ function viewContacts(root) {
 async function endMatch(m) {
   if (!confirm("Kontakt beenden? Der gemeinsame Chat wird für beide gelöscht.")) return;
   await anon(keyOf(m), "DELETE", `/matches/${m.id}`).catch((e) => { if (e.status !== 404) throw e; });
+  store.setPair(m.id, null);
   if (m.role === "guest") dropKey(m.id);
   await poll(); render();
 }
@@ -432,18 +437,38 @@ function editSeek(s, after) {
       h("div", { className: "row" }, h("button", { className: "primary" }, "Veröffentlichen"))));
 }
 const LANGS = ["de", "en", "ar", "zh", "fa", "fr", "he", "hi", "hy", "az", "id", "it", "ja", "ko", "pl", "pt", "ru", "es", "sr", "sq", "tr", "uk", "ur", "vi"];
+/** Öffnet die verschlüsselte Verbindung oder erklärt, warum sie nicht zustande kommt. */
+async function secure(m) {
+  if (!m.pub) { await decide(m.id, true); m = matches.find((x) => x.id === m.id) ?? m; }
+  const pair = store.pairOf(m.id);
+  if (!pair || pair.pub !== m.pub) throw new Error("Auf diesem Gerät fehlt der Schlüssel zu diesem Chat. Lies unter „Mein Profil“ eine Sicherung ein oder beende den Kontakt.");
+  if (!m.peer) throw new Error("Die andere Person muss die App erst neu öffnen, damit ihr verschlüsselt schreiben könnt.");
+  if (pair.peer && pair.peer !== m.peer) throw new Error("Achtung: Der Schlüssel der anderen Person wurde ausgetauscht. Jemand könnte mitlesen wollen. Bitte den Kontakt beenden.");
+  if (!pair.peer) store.setPair(m.id, { ...pair, peer: m.peer });
+  return { chat: await e2e.session(m.id, pair, m.peer), code: await e2e.safetyCode(pair.pub, m.peer) };
+}
 async function openTalk(m) {
+  const { chat, code } = await secure(m);
   const key = keyOf(m), log = h("div", { className: "talk" }), input = h("input", { required: true, maxLength: 4000, placeholder: "Nachricht", "aria-label": "Nachricht" });
   store.data.opened = [...new Set([...store.data.opened, m.id])]; store.save(); m.unread = false; refreshSidebar();
   const lang = h("select", { "aria-label": "Übersetzen in", onchange: () => { store.data.settings.lang = lang.value; store.save(); } }, LANGS.map((l) => h("option", { value: l, selected: l === (store.data.settings.lang || navigator.language.slice(0, 2)) }, new Intl.DisplayNames([l], { type: "language" }).of(l))));
   let last = 0, chain = Promise.resolve();
+  const rows = [], seen = new Set();
   const load = () => (chain = chain.catch(() => {}).then(async () => {
     for (const r of await anon(key, "GET", `/matches/${m.id}/messages?after=${last}`)) {
-      last = r.n; const p = h("p", { className: r.mine ? "mine" : "", title: new Date(r.sent).toLocaleString("de") }, r.body); log.append(p);
-      if (!r.mine) p.append(h("button", { className: "link small", onclick: act(async (e) => {
+      last = r.n;
+      let text = null;
+      try { text = await chat.open(r.body, r.mine); } catch { /* unten als unlesbar angezeigt */ }
+      // Eine wörtlich wiederholte Sendung kann nur vom Server stammen.
+      if (seen.has(r.body)) continue;
+      seen.add(r.body);
+      const p = h("p", { className: r.mine ? "mine" : "", title: new Date(r.sent).toLocaleString("de") }, text ?? h("em", {}, "Diese Nachricht lässt sich nicht entschlüsseln.")); log.append(p);
+      if (text !== null) rows.push(r);
+      if (!r.mine && text !== null) p.append(h("button", { className: "link small", onclick: act(async (e) => {
         const b = e.target; b.disabled = true;
-        try { const { text } = await anon(key, "POST", `/matches/${m.id}/translate`, { n: r.n, lang: lang.value }); b.replaceWith(h("span", { className: "translated" }, text)); } finally { b.disabled = false; }
-      }) }, "Übersetzen")); log.scrollTop = log.scrollHeight;
+        try { const t = await anon(key, "POST", `/matches/${m.id}/translate`, { text, lang: lang.value }); b.replaceWith(h("span", { className: "translated" }, t.text)); } finally { b.disabled = false; }
+      }) }, "Übersetzen"));
+      log.scrollTop = log.scrollHeight;
     }
   }));
   const rate = m.dialog && !store.data.rated.includes(m.id) && h("div", { className: "row" }, h("span", {}, "Wie ist euer Austausch?"), [["Bereichernd", "good"], ["Teils, teils", "mixed"], ["Nicht gut", "bad"]].map(([t, rating]) =>
@@ -451,10 +476,20 @@ async function openTalk(m) {
       await anon(key, "POST", `/matches/${m.id}/rating`, { rating }).catch((e) => { if (e.status !== 409) throw e; });
       store.data.rated.push(m.id); store.save(); rate.replaceWith(h("p", { className: "muted" }, "Danke. Gezählt wird nur anonym."));
     }) }, t)));
+  const report = h("details", {}, h("summary", {}, "Melden"), h("form", { onsubmit: act(async (e) => {
+    const f = new FormData(e.target), keys = f.has("log") ? await Promise.all(rows.slice(-50).map(async (r) => ({ n: r.n, key: await chat.reveal(r.body, r.mine) }))) : [];
+    await anon(key, "POST", `/matches/${m.id}/report`, { reason: f.get("reason"), keys });
+    report.replaceWith(h("p", { className: "muted" }, "Danke, die Meldung ist eingegangen."));
+  }) }, field("Was stimmt hier nicht?", h("textarea", { name: "reason", rows: 2, required: true, maxLength: 500 })),
+    h("label", { className: "toggle" }, h("input", { type: "checkbox", name: "log" }), "Die letzten 50 Nachrichten für die Moderation entschlüsseln und mitschicken"),
+    h("small", { className: "muted" }, "Ohne sie kann die Moderation den Chat nicht lesen und kaum beurteilen. Spätere Nachrichten bleiben verschlüsselt."),
+    h("div", { className: "row" }, h("button", {}, "Meldung absenden"))));
   const d = dialog(`${m.other} · ${m.topic}`, log, h("form", { className: "row", onsubmit: act(async () => {
-    await anon(key, "POST", `/matches/${m.id}/messages`, { body: input.value }); input.value = ""; await load(); input.focus();
-  }) }, input, h("button", { className: "primary" }, "Senden")), h("small", { className: "muted" }, "Der Betreiber kann diese Nachrichten technisch lesen. Gib persönliche Daten nur weiter, wenn du es möchtest. „Übersetzen“ sendet nur die gewählte Nachricht an Claude."), h("label", { className: "toggle" }, "Übersetzen in", lang), rate || "",
-    h("div", { className: "row" }, reportButton((reason) => anon(key, "POST", `/matches/${m.id}/report`, { reason }), "Die Moderation sieht dann den Chatverlauf. ")));
+    await anon(key, "POST", `/matches/${m.id}/messages`, { body: await chat.seal(input.value) }); input.value = ""; await load(); input.focus();
+  }) }, input, h("button", { className: "primary" }, "Senden")),
+    h("small", { className: "muted" }, "Ende-zu-Ende-verschlüsselt: Den Inhalt könnt nur ihr beide lesen. Wann ihr schreibt, sieht der Server weiterhin. „Übersetzen“ sendet die gewählte Nachricht unverschlüsselt über unseren Server an Claude."),
+    h("details", {}, h("summary", {}, "Sicherheitscode"), h("p", { className: "code" }, code), h("small", { className: "muted" }, "Vergleicht ihn auf einem anderen Weg, etwa am Telefon. Ist er bei euch beiden gleich, hat niemand die Schlüssel ausgetauscht.")),
+    h("label", { className: "toggle" }, "Übersetzen in", lang), rate || "", report);
   await load();
   const timer = setInterval(() => load().catch((e) => { if (e.status === 404) { clearInterval(timer); toast("Der Kontakt wurde beendet."); closeDialog(); } }), 3000);
   d.addEventListener("close", () => { clearInterval(timer); poll().then(() => view === "contacts" && render()); }, { once: true });
