@@ -68,3 +68,9 @@ Die Weboberfläche nutzt dieselbe API. Konto-Aufrufe senden `Authorization: Bear
 - Passwort-Rücksetzung; derzeit gibt es keine.
 - Ende-zu-Ende-Verschlüsselung der Kontakt-Chats.
 - Benachrichtigung außerhalb der geöffneten App (Push); derzeit fragt der Browser alle 10 Sekunden nach.
+
+## Lizenz
+
+Copyright (C) 2026 Stefan Helmert
+
+Freie Software unter der [GNU Affero General Public License](LICENSE), Version 3 oder (nach deiner Wahl) jeder späteren Version (`AGPL-3.0-or-later`). Wer eine veränderte Fassung als Netzwerkdienst anbietet, muss deren Nutzern den Quellcode zugänglich machen (Abschnitt 13). Ohne jede Gewährleistung.
