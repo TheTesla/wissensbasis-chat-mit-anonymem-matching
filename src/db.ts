@@ -58,6 +58,23 @@ CREATE TRIGGER IF NOT EXISTS entries_ad AFTER DELETE ON entries BEGIN
 CREATE TRIGGER IF NOT EXISTS entries_au AFTER UPDATE OF title, body ON entries BEGIN
   UPDATE entries_fts SET title = new.title, body = new.body WHERE rowid = new.n; END;
 
+-- Automatisch recherchierte Eintraege: oeffentlich, ohne Konto und ohne Schluessel.
+-- Wer die Recherche ausgeloest hat, wird bewusst nirgends gespeichert.
+CREATE TABLE IF NOT EXISTS research (
+  entry_id TEXT PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
+  checked TEXT NOT NULL,
+  valid_days INTEGER NOT NULL,
+  sources TEXT NOT NULL
+);
+
+-- Oeffentliches Organisationsprofil: ein oeffentlicher Eintrag, den alle Mitglieder pflegen.
+CREATE TABLE IF NOT EXISTS org_profiles (
+  org_id TEXT PRIMARY KEY REFERENCES orgs(id) ON DELETE CASCADE,
+  entry_id TEXT NOT NULL UNIQUE REFERENCES entries(id) ON DELETE CASCADE
+);
+CREATE TRIGGER IF NOT EXISTS org_profiles_ad AFTER DELETE ON org_profiles BEGIN
+  DELETE FROM entries WHERE id = old.entry_id; END;
+
 -- Kontaktgesuche und Treffer kennen ausschliesslich anonyme Schluessel.
 CREATE TABLE IF NOT EXISTS seeks (
   n INTEGER PRIMARY KEY,
@@ -98,6 +115,10 @@ CREATE TABLE IF NOT EXISTS used_tickets (nonce TEXT PRIMARY KEY, expires INTEGER
 export type Entry = {
   id: string; scope: "user" | "org" | "public"; owner_id: string | null; key_hash: string | null;
   org_id: string | null; title: string; body: string; updated: string; author: string | null;
+  /** Nur bei Rechercheartikeln gesetzt; fresh: 1 = noch innerhalb der Haltbarkeit. */
+  checked: string | null; sources: string | null; fresh: 0 | 1 | null;
+  /** Name der Organisation, wenn der Eintrag ihr oeffentliches Profil ist. */
+  profile_of: string | null;
 };
 export type Seek = { id: string; key_hash: string; alias: string; title: string; body: string };
 
@@ -113,7 +134,11 @@ export const VISIBLE = `(e.scope = 'public'
   OR (e.scope = 'user' AND e.owner_id = ?)
   OR (e.scope = 'org' AND e.org_id IN (SELECT org_id FROM members WHERE user_id = ?)))`;
 export const ENTRY_COLS = `e.id, e.scope, e.owner_id, e.key_hash, e.org_id, e.title, e.body, e.updated,
-  (SELECT name FROM users u WHERE u.id = e.owner_id) AS author`;
+  (SELECT name FROM users u WHERE u.id = e.owner_id) AS author,
+  (SELECT checked FROM research r WHERE r.entry_id = e.id) AS checked,
+  (SELECT sources FROM research r WHERE r.entry_id = e.id) AS sources,
+  (SELECT date(checked, '+' || valid_days || ' days') > date('now') FROM research r WHERE r.entry_id = e.id) AS fresh,
+  (SELECT o.name FROM org_profiles p JOIN orgs o ON o.id = p.org_id WHERE p.entry_id = e.id) AS profile_of`;
 
 /**
  * Teilwortsuche (Trigramme), damit "Imker" auch "Hobbyimkerei" findet.

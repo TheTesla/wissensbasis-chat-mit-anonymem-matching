@@ -8,6 +8,16 @@ const text = (t: string) => ({ blocks: [{ type: "text", text: t }], stop: "end_t
 const call = (name: string, input: unknown) => ({ blocks: [{ type: "tool_use", id: `toolu_${Math.random().toString(36).slice(2)}`, name, input }], stop: "tool_use" });
 
 function answer(b: Body) {
+  if (b.tools?.some((t) => t.name === "web_search")) {
+    const update = (b.messages[0].content as string).includes("bereits diesen Artikel");
+    const url = "https://example.org/drucker";
+    return { stop: "end_turn", blocks: [
+      { type: "server_tool_use", id: "srvtoolu_1", name: "web_search", input: { query: "open source 3d printer" } },
+      { type: "web_search_tool_result", tool_use_id: "srvtoolu_1", content: [{ type: "web_search_result", url, title: "Beispiel", encrypted_content: "x", page_age: null }] },
+      { type: "text", text: JSON.stringify({ publishable: !/Privatperson/.test(b.messages[0].content as string), title: "Open-Source-3D-Drucker",
+        body: update ? "Demo-Artikel, geprüft." : "Demo-Artikel, erfundener Inhalt.", valid_days: 30,
+        sources: [{ title: "Beispiel", url }, { title: "Erfunden", url: "https://erfunden.example/" }] }) }] };
+  }
   if (!b.stream) {
     const { title, body } = JSON.parse(b.messages[0].content as string);
     return text(JSON.stringify({ title, body: body.replace(/\b(in|aus) [A-ZÄÖÜ]\p{L}+/gu, "$1 einer Stadt"), removed: ["Ortsangaben"], risks: [] }));
@@ -31,6 +41,10 @@ function answer(b: Body) {
   if (/merk|wiki/i.test(q) && !result("propose_wiki_entry")) return call("propose_wiki_entry", { title: words.slice(0, 50), body: q });
   const found = result("wiki_search");
   if (found === undefined) return call("wiki_search", { query: words });
+  if (has("web_research") && /drucker|privatperson/i.test(q) && result("web_research") === undefined) {
+    const hit = found.startsWith("[") ? JSON.parse(found).find((e: { research?: string }) => e.research) : undefined;
+    return call("web_research", { question: /privatperson/i.test(q) ? "Wer ist diese Privatperson?" : "Welche Open-Source-3D-Drucker gibt es?", ...(hit && { entry_id: hit.id }) });
+  }
   const titles = found.startsWith("[") ? JSON.parse(found).map((e: { title: string }) => `[[${e.title}]]`).join(", ") : "nichts";
   return text(`**Demo-Antwort** ohne echtes Modell. Im Wiki gefunden: ${titles}.`);
 }
@@ -49,8 +63,8 @@ export async function startMock() {
     const ev = (type: string, d: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...d })}\n\n`);
     ev("message_start", { message: { ...msg, content: [], stop_reason: null } });
     blocks.forEach((b: any, index) => {
-      ev("content_block_start", { index, content_block: b.type === "text" ? { type: "text", text: "" } : { ...b, input: {} } });
-      const deltas = b.type === "text" ? b.text.match(/.{1,12}/gsu).map((t: string) => ({ type: "text_delta", text: t })) : [{ type: "input_json_delta", partial_json: JSON.stringify(b.input) }];
+      ev("content_block_start", { index, content_block: b.type === "text" ? { type: "text", text: "" } : b.input ? { ...b, input: {} } : b });
+      const deltas = b.type === "text" ? b.text.match(/.{1,12}/gsu).map((t: string) => ({ type: "text_delta", text: t })) : b.input ? [{ type: "input_json_delta", partial_json: JSON.stringify(b.input) }] : [];
       for (const delta of deltas) ev("content_block_delta", { index, delta });
       ev("content_block_stop", { index });
     });

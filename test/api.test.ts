@@ -115,6 +115,57 @@ test("Chat: Profil nur bei Freigabe, Vorschlag speichert nichts", async () => {
   assert.match((await u("POST", "/anonymize", { title: "Tipp", body: "Ich wohne in Dresden" })).body.body, /einer Stadt/);
 });
 
+test("Webrecherche: einmal recherchieren, dann wiederverwenden, nach Ablauf nur prüfen", async () => {
+  const [a, b] = [await user("jonas"), await user("karla")];
+  const researches = () => mock.requests.filter((r) => r.tools?.some((t) => t.name === "web_search"));
+  const ask = "Ich bin Jonas aus Pirna, welcher 3D-Drucker passt zu mir?";
+  await chat(a, ask, { profile: ["Rollstuhlfahrer"] });
+  assert.equal(researches().length, 0, "ausgeschaltet: keine Recherche");
+
+  const pub = (await chat(a, ask, { research: true, profile: ["Rollstuhlfahrer"] })).find((e) => e.event === "published")!.data;
+  assert.equal(researches().length, 1);
+  assert.doesNotMatch(JSON.stringify(researches()[0]), /Jonas|Pirna|Rollstuhl/, "Recherche kennt weder Chat noch Profil");
+  const e = (await b("GET", `/entries/${pub.id}`)).body;
+  assert.equal(e.scope, "public"); assert.equal(e.editable, false); assert.equal(e.research.fresh, true);
+  assert.deepEqual(e.research.sources.map((s: { url: string }) => s.url), ["https://example.org/drucker"], "unbelegte Quelle entfernt");
+  const row = db.prepare("SELECT owner_id, key_hash FROM entries WHERE id = ?").get(pub.id)!;
+  assert.deepEqual({ ...row }, { owner_id: null, key_hash: null });
+
+  await chat(b, "Welcher Open-Source 3D-Drucker ist gut?", { research: true });
+  assert.equal(researches().length, 1, "aktueller Artikel wird wiederverwendet");
+
+  db.prepare("UPDATE research SET checked = date('now', '-30 days')").run();
+  assert.equal((await b("GET", `/entries/${pub.id}`)).body.research.fresh, false);
+  const again = (await chat(b, "Welcher Open-Source 3D-Drucker ist gut?", { research: true })).find((x) => x.event === "published")!.data;
+  assert.deepEqual(again, { id: pub.id, title: pub.title, updated: true });
+  assert.equal(researches().length, 2);
+  const now = (await b("GET", `/entries/${pub.id}`)).body;
+  assert.equal(now.research.fresh, true); assert.match(now.body, /geprüft/);
+
+  const before = db.prepare("SELECT count(*) AS n FROM entries").get()!.n;
+  const none = await chat(a, "Wer ist diese Privatperson?", { research: true });
+  assert.ok(!none.some((x) => x.event === "published")); assert.equal(none.at(-1)!.event, "done");
+  assert.equal(db.prepare("SELECT count(*) AS n FROM entries").get()!.n, before);
+});
+
+test("Öffentliches Organisationsprofil", async () => {
+  const [a, b, c] = [await user("lena"), await user("moritz"), await user("nora")];
+  const org = (await a("POST", "/orgs", { name: "Reparaturcafe" })).body[0];
+  assert.equal(org.profile_id, null, "ohne Profil: Oberfläche empfiehlt eines");
+  await b("POST", "/orgs/join", { invite: org.invite });
+  const put = (u: User, body: string) => u("PUT", `/orgs/${org.id}/profile`, { body });
+  assert.equal((await put(c, "fremd")).status, 403);
+  const id = (await put(a, "Wir reparieren Toaster")).body[0].profile_id;
+  assert.equal((await put(b, "Wir reparieren Radios")).body[0].profile_id, id, "Mitglied bearbeitet dasselbe Profil");
+  const e = (await c("GET", "/entries?q=radios")).body[0];
+  assert.equal(e.id, id); assert.equal(e.author, "Reparaturcafe (Selbstauskunft)"); assert.equal(e.editable, false);
+  await a("DELETE", "/me");
+  assert.equal((await c("GET", `/entries/${id}`)).status, 200, "bleibt, solange es Mitglieder gibt");
+  assert.equal((await c("DELETE", `/orgs/${org.id}/profile`)).status, 403);
+  await b("DELETE", `/orgs/${org.id}/membership`);
+  assert.equal((await c("GET", `/entries/${id}`)).status, 404, "verschwindet mit der Organisation");
+});
+
 test("Suche: Teilwörter, kurze Begriffe und Sonderzeichen", async () => {
   const u = await user("hanna");
   await u("POST", "/entries", { title: "Einsatz von KI im Verein", body: "Notizen", scope: "user" });

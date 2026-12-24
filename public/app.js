@@ -128,16 +128,16 @@ function viewChat(root) {
   const log = h("div", { id: "log" });
   const msgs = conv()?.messages ?? [];
   if (msgs.length) log.append(...msgs.map(bubble));
-  else log.append(h("div", { className: "hello" }, h("h1", {}, `Hallo ${me.name}`), h("p", { className: "muted" }, "Frag etwas, oder lass Wissen aus dem Gespräch ins Wiki übernehmen.")));
+  else log.append(h("div", { className: "hello" }, h("h1", {}, `Hallo ${me.name}`), h("p", { className: "muted" }, "Frag etwas, oder lass Wissen aus dem Gespräch ins Wiki übernehmen."), me.orgs.map(profileTip)));
   const input = h("textarea", { id: "input", rows: 2, placeholder: "Nachricht schreiben", "aria-label": "Nachricht",
     onkeydown: (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); form.requestSubmit(); } } });
   const form = h("form", { id: "composer", onsubmit: (e) => {
     e.preventDefault();
     if (running) return running.abort();
     const t = input.value.trim(); if (t) { input.value = ""; send(t); }
-  } }, input, h("div", { className: "row" }, toggle("Profil verwenden", "profile"), toggle("Kontaktvorschläge", "contacts"),
+  } }, input, h("div", { className: "row" }, toggle("Profil verwenden", "profile"), toggle("Kontaktvorschläge", "contacts"), toggle("Webrecherche", "research"),
     h("button", { id: "send", className: "primary" }, running ? "Stopp" : "Senden")),
-    h("small", { className: "muted" }, "Nachrichten und ein freigegebenes Profil werden zur Beantwortung an die Claude API gesendet. Verlauf und Profil speichert nur dieser Browser."));
+    h("small", { className: "muted" }, "Nachrichten und ein freigegebenes Profil werden zur Beantwortung an die Claude API gesendet. Verlauf und Profil speichert nur dieser Browser. Bei eingeschalteter Webrecherche erscheinen Ergebnisse zu allgemeinen Sachfragen automatisch und ohne Bezug zu dir in der öffentlichen Wissensbasis."));
   root.append(log, form);
   log.scrollTop = log.scrollHeight;
 }
@@ -160,13 +160,14 @@ async function send(text) {
   try {
     store.save(); render(); paint();
     const s = store.data.settings;
-    const res = await request("POST", "/chat", { messages: history, contacts: s.contacts, profile: s.profile ? store.data.profile.map((p) => p.text) : [] }, auth(), abort.signal);
+    const res = await request("POST", "/chat", { messages: history, contacts: s.contacts, research: s.research, profile: s.profile ? store.data.profile.map((p) => p.text) : [] }, auth(), abort.signal);
     const on = {
       text: ({ t }) => { reply.content += t; status = ""; },
       status: ({ text }) => { status = text; },
       notice: ({ text }) => { reply.notice = text; },
       error: ({ text }) => { reply.notice = text; },
       proposal: (p) => { reply.cards.push({ ...p, id: crypto.randomUUID() }); },
+      published: (p) => { reply.cards.push({ kind: "published", entry: p.id, title: p.title, updated: p.updated, id: crypto.randomUUID() }); },
       contact: (p) => {
         // Nur der Browser weiß, welche Gesuche eigene sind; der Server kann das nicht filtern.
         if (store.data.keyring.some((k) => k.id === p.seek_id) || store.data.seenSeeks.includes(p.seek_id)) return;
@@ -208,6 +209,8 @@ function card(c) {
   const done = (label) => { c.done = label; store.save(); render(); };
   const box = (title, body, ...actions) => h("section", { className: "card" }, h("h4", {}, title), body,
     c.done ? h("p", { className: "muted" }, c.done) : h("div", { className: "row" }, actions, h("button", { onclick: () => done("Verworfen") }, "Verwerfen")));
+  if (c.kind === "published") return h("p", { className: "muted" }, c.updated ? "In der Wissensbasis aktualisiert: " : "In der Wissensbasis veröffentlicht: ",
+    h("button", { className: "link", onclick: act(() => openEntry(c.entry)) }, c.title));
   if (c.kind === "entry") return box(`Wiki-Vorschlag: ${c.title}`, markdown(c.body), h("button", { className: "primary", onclick: () => editEntry({ title: c.title, body: c.body, scope: "user" }, () => done("Gespeichert")) }, "Prüfen und speichern"));
   if (c.kind === "profile") return box("Für dein Profil merken?", h("p", {}, c.text), h("button", { className: "primary", onclick: () => { addNote(c.text); done("Lokal gespeichert"); } }, "Merken"));
   if (c.kind === "seek") return box(`Kontaktgesuch: ${c.topic}`, h("p", {}, c.description), h("button", { className: "primary", onclick: () => editSeek(c, () => done("Veröffentlicht")) }, "Prüfen und veröffentlichen"));
@@ -219,12 +222,13 @@ function card(c) {
 }
 
 // ---------- Wiki ----------
+const stand = (e) => !e.research ? e.updated : `geprüft am ${e.research.checked}${e.research.fresh ? "" : ", wird bei der nächsten Frage neu geprüft"}`;
 async function viewWiki(root) {
   const list = h("div", { className: "list" });
   const load = act(async () => {
     const rows = await api("GET", `/entries?q=${encodeURIComponent(wiki.q)}&scope=${wiki.scope}`);
     list.replaceChildren(...(rows.length ? rows.map((e) => h("button", { className: "item", onclick: act(() => openEntry(e.id)) },
-      h("strong", {}, e.title), badge(e), h("p", {}, e.body.replace(/[#*_`>[\]]/g, "")), h("small", {}, `${e.author} · ${e.updated}`)))
+      h("strong", {}, e.title), badge(e), h("p", {}, e.body.replace(/[#*_`>[\]]/g, "")), h("small", {}, `${e.author} · ${stand(e)}`)))
       : [h("p", { className: "muted" }, wiki.q ? "Keine Treffer." : "Noch keine Einträge. Lege den ersten an oder lass dir im Chat einen vorschlagen.")]));
   });
   let t;
@@ -244,7 +248,9 @@ async function openEntry(id) {
   const e = await api("GET", `/entries/${id}`);
   const mineAnon = store.data.keyring.find((k) => k.kind === "entry" && k.id === id);
   const remove = async (fn) => { if (confirm(`„${e.title}“ endgültig löschen?`)) { await fn(); closeDialog(); render(); } };
-  dialog(e.title, h("p", { className: "muted" }, badge(e), ` ${e.author} · ${e.updated}`), markdown(e.body), h("div", { className: "row" },
+  dialog(e.title, h("p", { className: "muted" }, badge(e), ` ${e.author} · ${stand(e)}`), markdown(e.body),
+    e.research && h("section", {}, h("h4", {}, "Quellen"), h("ul", {}, e.research.sources.map((s) => h("li", {}, h("a", { href: s.url, target: "_blank", rel: "noopener noreferrer" }, s.title || s.url)))),
+      h("small", {}, "Automatisch recherchiert, kann Fehler enthalten.")), h("div", { className: "row" },
     e.editable && h("button", { className: "primary", onclick: () => editEntry(e) }, "Bearbeiten"),
     e.owned && e.scope !== "public" && h("button", { onclick: () => publishAnon(e.title, e.body) }, "Anonym veröffentlichen"),
     e.owned && h("button", { className: "danger", onclick: act(() => remove(() => api("DELETE", `/entries/${id}`))) }, "Löschen"),
@@ -411,12 +417,35 @@ async function openTalk(m) {
 }
 
 // ---------- Organisationen ----------
+/** Empfehlung für Organisationen ohne öffentliches Profil. */
+function profileTip(o) {
+  if (o.profile_id || store.data.hiddenTips.includes(o.id)) return null;
+  return h("section", { className: "card tip" }, h("h4", {}, `Empfehlung: Stellt „${o.name}“ öffentlich vor`),
+    h("p", {}, "Mit einem öffentlichen Organisationsprofil finden euch andere über das Wiki und im Chat, wenn sie nach euren Themen fragen."),
+    h("div", { className: "row" }, h("button", { className: "primary", onclick: act(() => editProfile(o)) }, "Profil anlegen"),
+      h("button", { onclick: () => { store.data.hiddenTips.push(o.id); store.save(); render(); } }, "Nicht mehr empfehlen")));
+}
+const PROFILE_TEMPLATE = "## Was wir tun\n\n\n## Unsere Themen und Angebote\n\n\n## Für wen\n\n\n## Website und öffentlicher Kontakt\n";
+async function editProfile(o) {
+  const body = o.profile_id ? (await api("GET", `/entries/${o.profile_id}`)).body : PROFILE_TEMPLATE;
+  dialog(`Öffentliches Profil: ${o.name}`, h("p", {}, "Für alle angemeldeten Nutzer sichtbar. Alle Mitglieder können es bearbeiten; wer es geschrieben hat, wird nicht angezeigt. Nennt Personen nur mit deren Einverständnis."),
+    h("form", { onsubmit: act(async (e) => {
+      const text = new FormData(e.target).get("body");
+      if (text.trim() === PROFILE_TEMPLATE.trim()) throw new Error("Bitte die Vorlage zuerst ausfüllen.");
+      me.orgs = await api("PUT", `/orgs/${o.id}/profile`, { body: text }); closeDialog(); toast("Profil veröffentlicht"); render();
+    }) }, field("Profil", h("textarea", { name: "body", rows: 14, value: body, required: true }), "Markdown"),
+      h("div", { className: "row" }, h("button", { className: "primary" }, "Veröffentlichen"),
+        o.profile_id && h("button", { type: "button", className: "danger", onclick: act(async () => {
+          if (!confirm(`Öffentliches Profil von „${o.name}“ löschen?`)) return;
+          me.orgs = await api("DELETE", `/orgs/${o.id}/profile`); closeDialog(); render();
+        }) }, "Profil löschen"))));
+}
 function viewOrgs(root) {
   const mini = (label, name, btn, path) => h("form", { className: "row", onsubmit: act(async (e) => { me.orgs = await api("POST", path, { [name]: new FormData(e.target).get(name) }); render(); }) },
     h("input", { name, required: true, placeholder: label, "aria-label": label }), h("button", {}, btn));
-  root.append(h("header", {}, h("h1", {}, "Organisationen")), h("p", { className: "muted" }, "Mitglieder können gemeinsame Wiki-Einträge lesen und bearbeiten."),
+  root.append(h("header", {}, h("h1", {}, "Organisationen")), h("p", { className: "muted" }, "Mitglieder können gemeinsame Wiki-Einträge lesen und bearbeiten."), h("div", {}, me.orgs.map(profileTip)),
     h("div", { className: "list" }, me.orgs.map((o) => h("div", { className: "item" }, h("strong", {}, o.name), h("p", {}, "Einladungscode: ", h("code", {}, o.invite)),
-      h("div", { className: "row" }, h("button", { onclick: act(async () => {
+      h("div", { className: "row" }, h("button", { onclick: act(() => editProfile(o)) }, o.profile_id ? "Öffentliches Profil bearbeiten" : "Öffentliches Profil anlegen"), h("button", { onclick: act(async () => {
         if (!confirm(`„${o.name}“ verlassen? Verlässt das letzte Mitglied die Organisation, werden ihre Einträge gelöscht.`)) return;
         me.orgs = await api("DELETE", `/orgs/${o.id}/membership`); render();
       }) }, "Verlassen"))))),

@@ -27,6 +27,7 @@ const Alias = text(40);
 export function createApp(dbPath: string) {
   const db = openDb(dbPath);
   const app = express();
+  const researchLimit = Number(process.env.RESEARCH_DAILY_LIMIT || 20);
   const dailyLimit = Number(process.env.DAILY_LIMIT || 100);
   // Bewusst nur im Speicher: Weder Tickets noch Zähler sollen später Konten und Schlüssel verknüpfen lassen.
   const ticketSecret = randomBytes(32);
@@ -212,7 +213,7 @@ export function createApp(dbPath: string) {
     next();
   });
   const orgsOf = (user: string) =>
-    db.prepare("SELECT o.id, o.name, o.invite FROM orgs o JOIN members m ON m.org_id = o.id WHERE m.user_id = ? ORDER BY o.name").all(user);
+    db.prepare("SELECT o.id, o.name, o.invite, (SELECT entry_id FROM org_profiles p WHERE p.org_id = o.id) AS profile_id FROM orgs o JOIN members m ON m.org_id = o.id WHERE m.user_id = ? ORDER BY o.name").all(user);
   const requireMember = (user: string, org: string | null | undefined) => {
     if (!org || !db.prepare("SELECT 1 FROM members WHERE org_id = ? AND user_id = ?").get(org, user))
       throw new HttpError(403, "Du gehörst nicht zu dieser Organisation.");
@@ -259,11 +260,32 @@ export function createApp(dbPath: string) {
     res.json(orgsOf(res.locals.user));
   });
 
+  app.put("/api/orgs/:id/profile", (req, res) => {
+    const { body } = z.object({ body: text(20_000) }).parse(req.body);
+    const org = req.params.id;
+    requireMember(res.locals.user, org);
+    // Kein owner_id: Das Profil gehört der Organisation und nennt nicht, wer es geschrieben hat.
+    const p = db.prepare("SELECT entry_id FROM org_profiles WHERE org_id = ?").get(org);
+    if (p) db.prepare("UPDATE entries SET body = ?, updated = ? WHERE id = ?").run(body, today(), p.entry_id);
+    else {
+      const id = randomUUID();
+      db.prepare("INSERT INTO entries (id, scope, title, body, updated) SELECT ?, 'public', name, ?, ? FROM orgs WHERE id = ?").run(id, body, today(), org);
+      db.prepare("INSERT INTO org_profiles VALUES (?, ?)").run(org, id);
+    }
+    res.json(orgsOf(res.locals.user));
+  });
+  app.delete("/api/orgs/:id/profile", (req, res) => {
+    requireMember(res.locals.user, req.params.id);
+    db.prepare("DELETE FROM org_profiles WHERE org_id = ?").run(req.params.id);
+    res.json(orgsOf(res.locals.user));
+  });
+
   // ---------- Wiki ----------
   const show = (e: Entry, user: string) => ({
     id: e.id, scope: e.scope, org_id: e.org_id, title: e.title, body: e.body, updated: e.updated,
-    author: e.key_hash ? "anonym" : e.author ?? "ehemaliges Mitglied",
+    author: e.profile_of ? `${e.profile_of} (Selbstauskunft)` : e.checked ? "Webrecherche durch Claude" : e.key_hash ? "anonym" : e.author ?? "ehemaliges Mitglied",
     owned: e.owner_id === user, editable: e.owner_id === user || e.scope === "org",
+    research: e.checked ? { checked: e.checked, fresh: Boolean(e.fresh), sources: JSON.parse(e.sources!) } : null,
   });
   const visible = (user: string, id: string) => {
     const e = getEntry(db, user, id);
@@ -324,6 +346,7 @@ export function createApp(dbPath: string) {
         .refine((m) => m[0].role === "user" && m.at(-1)!.role === "user", "Verlauf muss mit einer Nutzernachricht beginnen und enden."),
       profile: z.array(z.string().max(1000)).max(200).default([]),
       contacts: z.boolean().default(false),
+      research: z.boolean().default(false),
     }).parse(req.body);
     spend(res.locals.user);
     res.set({ "Content-Type": "text/event-stream", "X-Accel-Buffering": "no" });
@@ -331,12 +354,18 @@ export function createApp(dbPath: string) {
     const abort = new AbortController();
     res.on("close", () => abort.abort());
     const emit = (event: string, data: unknown) => { res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); };
+    // Recherchen dauern Minuten; Lebenszeichen verhindern, dass Proxys die Verbindung schließen.
+    const ping = setInterval(() => res.write(": ping\n\n"), 15_000);
     try {
-      await chat(input, { db, userId: res.locals.user, emit, contactTicket: (id) => issueTicket(`contact:${id}`) }, abort.signal);
+      await chat(input, {
+        db, userId: res.locals.user, emit, signal: abort.signal, contactTicket: (id) => issueTicket(`contact:${id}`),
+        // Zähler nur im Speicher: Die Datenbank soll nicht verraten, wer wann recherchiert hat.
+        spendResearch: () => limit(`research:${res.locals.user}`, researchLimit, DAY),
+      });
       emit("done", {});
     } catch (e) {
       if (!abort.signal.aborted) { logClaude(e); emit("error", { text: claudeError(e) }); }
-    }
+    } finally { clearInterval(ping); }
     res.end();
   });
 

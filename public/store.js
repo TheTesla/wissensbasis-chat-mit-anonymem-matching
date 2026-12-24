@@ -1,12 +1,13 @@
 // Alles in dieser Datei bleibt im Browser: Profil, Chatverläufe und der Schlüsselbund.
 // Der Schlüsselbund ist der EINZIGE Ort, an dem steht, welche anonymen Schlüssel zusammengehören.
-const empty = () => ({ profile: [], convs: [], keyring: [], seenSeeks: [], opened: [], settings: { profile: false, contacts: false, alias: "" } });
+const empty = () => ({ profile: [], convs: [], keyring: [], seenSeeks: [], opened: [], hiddenTips: [], settings: { profile: false, contacts: false, research: true, alias: "" } });
 let slot = null;
 export let data = empty();
 
 export function open(userId) {
   slot = `wissensnetz:${userId}`;
-  data = { ...empty(), ...JSON.parse(localStorage.getItem(slot) ?? "{}") };
+  const saved = JSON.parse(localStorage.getItem(slot) ?? "{}");
+  data = { ...empty(), ...saved, settings: { ...empty().settings, ...saved.settings } };
 }
 export function save() {
   try { localStorage.setItem(slot, JSON.stringify(data)); }

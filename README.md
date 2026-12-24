@@ -27,6 +27,8 @@ Den Kontaktablauf testest du mit zwei Browserprofilen: In A „Kontaktvorschläg
 | Privater Wiki-Eintrag | Server, am Konto | Nutzer, technisch auch der Betreiber |
 | Organisationseintrag | Server | Mitglieder (lesen und bearbeiten), Betreiber |
 | Öffentlicher Eintrag | Server, mit Name oder anonym | alle angemeldeten Nutzer |
+| Öffentliches Organisationsprofil | Server, an der Organisation, ohne Verfasser | alle angemeldeten Nutzer |
+| Rechercheartikel | Server, ohne jede Nutzerkennung | alle angemeldeten Nutzer |
 | Gesuch, Treffer, Kontakt-Chat | Server, nur an anonymen Schlüsseln | Beteiligte, technisch auch der Betreiber |
 
 ## Mehrere Schlüssel, ein Nutzer
@@ -36,6 +38,27 @@ Jeder anonyme Beitrag, jedes Gesuch und jeder Treffer bekommt im Browser einen e
 Gegen Spam holt der Browser mit Anmeldung ein Einmal-Ticket ohne Nutzerkennung und löst es in einer getrennten Anfrage ohne Anmeldung ein.
 
 **Grenze:** Das schützt bei Einsicht in die Datenbank und gegenüber anderen Nutzern. Ein Betreiber, der Anfragen live mitschneidet, könnte über IP-Adresse und Zeitpunkt trotzdem Zusammenhänge herstellen. Dagegen helfen blind signierte Tickets und ein Relay.
+
+## Automatische Wissensbasis
+
+Fragt jemand nach öffentlichen Sachinformationen, etwa nach Open-Source-3D-Druckern, sucht Claude zuerst in der Wissensbasis:
+
+| Vorhandener Artikel | Was passiert |
+|---|---|
+| keiner | Webrecherche, Ergebnis wird veröffentlicht |
+| noch aktuell | Antwort direkt aus dem Artikel, keine Recherche |
+| Haltbarkeit abgelaufen | Prüfung auf Aktualität mit weniger Suchen, Artikel wird aktualisiert |
+| aktuell, aber Antwort fehlt | Artikel wird ergänzt |
+
+Die Haltbarkeit legt Claude je Thema fest (1 bis 365 Tage).
+
+So bleibt der Nutzerbezug draußen: Die Recherche (`src/research.ts`) ist ein eigener Claude-Aufruf. Er erhält nur eine allgemein formulierte Frage, nie Verlauf, Profil oder Nutzerkennung. Wer sie ausgelöst hat, wird nicht gespeichert. Veröffentlicht wird nur mit Quellen, die nachweislich in den Suchergebnissen vorkamen; Themen zu Privatpersonen oder Einzelfällen bleiben unveröffentlicht. Abschalten lässt sich alles mit „Webrecherche“ unter dem Eingabefeld.
+
+**Grenze:** Dass die Frage neutral formuliert ist, stellt Claude sicher; technisch erzwungen ist nur, dass keine E-Mail-Adressen und Telefonnummern darin stehen. Artikel können Fehler enthalten. Löschen kann sie bisher nur der Betreiber in der Datenbank.
+
+## Öffentliches Organisationsprofil
+
+Organisationen ohne Profil sehen im Chat und unter „Organisationen“ die Empfehlung, eines anzulegen. Es ist ein öffentlicher Wiki-Eintrag, den Suche und Claude finden. Jedes Mitglied kann ihn bearbeiten oder löschen. Namen von Organisationen werden nicht geprüft, deshalb ist das Profil als Selbstauskunft gekennzeichnet.
 
 ## Kontaktablauf
 
@@ -52,9 +75,9 @@ Die Weboberfläche nutzt dieselbe API. Konto-Aufrufe senden `Authorization: Bear
 |---|---|
 | `POST /api/register`, `/login`, `/logout` | Konto, liefert `token` |
 | `GET`, `DELETE /api/me` | Konto ansehen, löschen |
-| `POST /api/orgs`, `/orgs/join`; `DELETE /api/orgs/:id/membership` | Organisationen |
+| `POST /api/orgs`, `/orgs/join`; `DELETE /api/orgs/:id/membership`; `PUT`, `DELETE /api/orgs/:id/profile` | Organisationen |
 | `GET /api/entries?q=&scope=`, `POST`; `GET`, `PUT`, `DELETE /api/entries/:id` | Wiki |
-| `POST /api/chat` | `{messages, profile?, contacts?}`, antwortet als Server-Sent Events: `text`, `status`, `proposal`, `contact`, `notice`, `error`, `done` |
+| `POST /api/chat` | `{messages, profile?, contacts?, research?}`, antwortet als Server-Sent Events: `text`, `status`, `proposal`, `contact`, `published`, `notice`, `error`, `done` |
 | `POST /api/anonymize` | `{title, body}` anonymisiert formulieren |
 | `POST /api/tickets` | Ticket für anonymes Schreiben |
 | `POST /api/anon/entries`, `/seeks`, `/matches`; `DELETE …/:id` | Anonyme Beiträge, Gesuche, Treffer |
@@ -64,7 +87,8 @@ Die Weboberfläche nutzt dieselbe API. Konto-Aufrufe senden `Authorization: Bear
 
 - HTTPS über einen Reverse Proxy (`trust proxy` in Express setzen, sonst teilen sich alle Nutzer eine IP-Begrenzung) und dort keine IP-Adressen protokollieren.
 - Datenschutzerklärung, Auftragsverarbeitung mit Anthropic und eine rechtliche Prüfung nach DSGVO. Claude Opus 5.6 setzt eine Datenaufbewahrung von 30 Tagen bei Anthropic voraus; über `CLAUDE_MODEL` lässt sich ein anderes Modell wählen.
-- Melden, Blockieren und Moderation für öffentliche Einträge und Kontakt-Chats, Altersgrenze (Digital Services Act).
+- Melden, Blockieren und Moderation für öffentliche Einträge, Rechercheartikel und Kontakt-Chats, Altersgrenze (Digital Services Act).
+- Rollen in Organisationen und Prüfung ihrer Identität; derzeit darf jedes Mitglied alles, und jeder kann unter beliebigem Namen eine Organisation gründen.
 - Passwort-Rücksetzung; derzeit gibt es keine.
 - Ende-zu-Ende-Verschlüsselung der Kontakt-Chats.
 - Benachrichtigung außerhalb der geöffneten App (Push); derzeit fragt der Browser alle 10 Sekunden nach.
