@@ -88,6 +88,19 @@ CREATE TABLE IF NOT EXISTS reports (
 -- Titel entfernter Rechercheartikel, damit die Automatik sie nicht gleich wieder anlegt.
 CREATE TABLE IF NOT EXISTS removed_research (title TEXT PRIMARY KEY COLLATE NOCASE);
 
+-- Veranstaltungen von Organisationen; sichtbar erst nach Freigabe durch die Moderation.
+CREATE TABLE IF NOT EXISTS events (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  day TEXT NOT NULL,
+  time TEXT NOT NULL,
+  place TEXT NOT NULL,
+  url TEXT,
+  approved INTEGER NOT NULL DEFAULT 0
+);
+
 -- Kontaktgesuche und Treffer kennen ausschliesslich anonyme Schluessel.
 CREATE TABLE IF NOT EXISTS seeks (
   n INTEGER PRIMARY KEY,
@@ -102,6 +115,9 @@ CREATE TRIGGER IF NOT EXISTS seeks_ai AFTER INSERT ON seeks BEGIN
   INSERT INTO seeks_fts(rowid, title, body) VALUES (new.n, new.title, new.body); END;
 CREATE TRIGGER IF NOT EXISTS seeks_ad AFTER DELETE ON seeks BEGIN
   DELETE FROM seeks_fts WHERE rowid = old.n; END;
+
+-- Kennzeichnet Gesuche aus der App "Begegnung & Kultur".
+CREATE TABLE IF NOT EXISTS dialog_seeks (seek_id TEXT PRIMARY KEY REFERENCES seeks(id) ON DELETE CASCADE);
 
 CREATE TABLE IF NOT EXISTS matches (
   id TEXT PRIMARY KEY,
@@ -182,8 +198,19 @@ function search<T>(db: DatabaseSync, table: "entries" | "seeks", cols: string, t
 
 export const searchEntries = (db: DatabaseSync, userId: string, q: string, limit = 50) =>
   search<Entry>(db, "entries", ENTRY_COLS, q, VISIBLE, [userId, userId], limit);
-export const searchSeeks = (db: DatabaseSync, q: string, limit = 8) =>
-  search<Seek>(db, "seeks", "e.id, e.key_hash, e.alias, e.title, e.body", q, "1", [], limit);
+/** Dialog-Gesuche sieht nur, wer die App selbst installiert hat. */
+export const searchSeeks = (db: DatabaseSync, q: string, dialog: boolean, limit = 8) =>
+  search<Seek>(db, "seeks", "e.id, e.key_hash, e.alias, e.title, e.body", q,
+    dialog ? "1" : "e.id NOT IN (SELECT seek_id FROM dialog_seeks)", [], limit);
+
+export type Event = {
+  id: string; org_id: string; org: string; profile_id: string | null; title: string; body: string;
+  day: string; time: string; place: string; url: string | null; approved: 0 | 1;
+};
+export const EVENTS = `SELECT v.*, o.name AS org, (SELECT entry_id FROM org_profiles p WHERE p.org_id = v.org_id) AS profile_id
+  FROM events v JOIN orgs o ON o.id = v.org_id WHERE v.day >= date('now')`;
+export const upcomingEvents = (db: DatabaseSync, limit = 200) =>
+  db.prepare(`${EVENTS} AND v.approved = 1 ORDER BY v.day, v.time LIMIT ?`).all(limit) as Event[];
 export const getEntry = (db: DatabaseSync, userId: string, id: string) =>
   db.prepare(`SELECT ${ENTRY_COLS} FROM entries e WHERE e.id = ? AND ${VISIBLE}`)
     .get(id, userId, userId) as Entry | undefined;

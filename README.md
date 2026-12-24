@@ -76,6 +76,14 @@ Das Zugangstoken liegt nur im Browser und wird zum Veröffentlichen durch den Se
 
 Neue Apps werden in `src/apps.ts` beschrieben und per Pull Request aufgenommen. Code von Dritten wird nie zur Laufzeit geladen.
 
+### Begegnung & Kultur
+
+Diese App bringt Menschen verschiedener Kulturen und Religionen zusammen, um Vorurteile abzubauen, auch Antisemitismus. Der Zweck steht offen in der App, und sie wirkt nur bei Nutzern, die sie selbst installieren.
+
+- **Veranstaltungen:** Organisationen mit öffentlichem Profil tragen sie ein. Sie erscheinen erst nach Freigabe durch ein Konto aus `MODERATORS`. Vor der Freigabe prüfen, ob die Organisation echt ist. Bei gefährdeten Gruppen genügt als Ort die Stadt.
+- **Gespräche:** Gesuche bestehen nur aus festen Themen. So veröffentlicht niemand Religion oder Herkunft. Kontakt entsteht wie überall nur, wenn beide zustimmen.
+- **Kein Profiling:** Religion und Herkunft haben kein Datenfeld. Claude ist angewiesen, sie weder zu erschließen noch zu erfragen.
+
 ## Melden und Moderation
 
 Öffentliche Einträge, Gesuche und Kontakt-Chats lassen sich melden. Wer meldet, wird nicht gespeichert. Konten aus `MODERATORS` sehen die Meldungen und können Inhalte entfernen. Einen Kontakt-Chat sieht die Moderation erst, wenn eine der beiden Personen ihn meldet. Entfernte Rechercheartikel legt die Automatik unter demselben Titel nicht wieder an.
@@ -102,6 +110,8 @@ Die Weboberfläche nutzt dieselbe API. Konto-Aufrufe senden `Authorization: Bear
 | `GET /api/apps`; `POST /api/apps/:id/authorize`, `/connect`, `/publish` | App-Katalog, Verbindung, Veröffentlichen |
 | `POST /api/entries/:id/report`, `/api/seeks/:id/report`, `/api/anon/matches/:id/report` | Melden |
 | `GET /api/moderation/reports`; `POST …/:id` | Moderation, `{remove}` |
+| `GET /api/events`, `DELETE …/:id`; `POST /api/orgs/:id/events`; `GET /api/moderation/events`, `POST …/:id` | Veranstaltungen, Freigabe mit `{approve}` |
+| `GET /api/dialogs`; `POST /api/anon/dialogs` | Dialog-Gesuche |
 | `POST /api/tickets` | Ticket für anonymes Schreiben |
 | `POST /api/anon/entries`, `/seeks`, `/matches`; `DELETE …/:id` | Anonyme Beiträge, Gesuche, Treffer |
 | `GET /api/anon/matches`; `POST …/:id/decision`; `GET`, `POST …/:id/messages` | Treffer und Kontakt-Chat |

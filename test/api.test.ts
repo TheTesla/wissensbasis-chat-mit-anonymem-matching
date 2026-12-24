@@ -238,6 +238,40 @@ test("Melden und Moderation", async () => {
   assert.equal((await anon(gk, "GET", "/matches")).body.length, 0);
 });
 
+test("Begegnung: Veranstaltungen nur nach Freigabe, Dialog ohne Freitext", async () => {
+  const [org, u] = [await user("quirin"), await user("rosa")];
+  const mod = await (async () => { const r = await call("POST", "/login", {}, { name: "Mona", password: "sehr-geheim-123" }); return (m: string, p: string, b?: unknown) => call(m, p, { authorization: `Bearer ${r.body.token}` }, b); })();
+  const o = (await org("POST", "/orgs", { name: "Kulturverein" })).body[0].id;
+  const day = new Date(Date.now() + 864e5).toISOString().slice(0, 10);
+  const add = (who: User, extra = {}) => who("POST", `/orgs/${o}/events`, { title: "Klezmerabend", body: "Konzert", day, time: "19:30", place: "Dresden", ...extra });
+  assert.equal((await add(org)).status, 400, "erst Profil");
+  await org("PUT", `/orgs/${o}/profile`, { body: "Wir machen Musik" });
+  assert.equal((await add(u)).status, 403);
+  assert.equal((await add(org, { url: "javascript:alert(1)" })).status, 400);
+  assert.equal((await add(org, { day: "2020-01-01" })).status, 400);
+  assert.equal((await add(org)).status, 201);
+  const ask = async (apps: string[]) => (await chat(u, "Ich mag Klezmer", { apps })).find((e) => e.event === "proposal")?.data;
+  assert.equal((await u("GET", "/events")).body.events.length, 0);
+  assert.equal(await ask(["begegnung"]), undefined, "nicht freigegeben: kein Vorschlag");
+  assert.equal((await u("GET", "/moderation/events")).status, 403);
+  const id = (await mod("GET", "/moderation/events")).body[0].id;
+  await mod("POST", `/moderation/events/${id}`, { approve: true });
+  assert.equal(await ask([]), undefined, "App nicht installiert: kein Vorschlag");
+  assert.equal((await ask(["begegnung"])).title, "Klezmerabend");
+  assert.equal((await u("DELETE", `/events/${id}`)).status, 403);
+  assert.equal((await org("DELETE", `/events/${id}`)).status, 204);
+
+  const sk = key(), gk = key();
+  assert.equal((await anon(sk, "POST", "/dialogs", { ticket: await ticket(org), topics: ["Ich bin …"], alias: "A" })).status, 400);
+  assert.equal((await anon(sk, "POST", "/dialogs", { ticket: await ticket(org), topics: ["Musik"], alias: "A" })).status, 201);
+  const d = (await u("GET", "/dialogs")).body.dialogs[0];
+  assert.deepEqual(Object.keys(d).sort(), ["id", "ticket", "title"]); assert.equal(d.title, "Dialog: Musik");
+  const seen = async (apps: string[]) => (await chat(u, "Erzähl etwas über Musik", { contacts: true, apps })).some((e) => e.event === "contact");
+  assert.equal(await seen([]), false); assert.equal(await seen(["begegnung"]), true);
+  assert.equal((await anon(gk, "POST", "/matches", { seek_id: d.id, ticket: d.ticket, alias: "B" })).status, 201);
+  assert.equal((await anon(sk, "GET", "/matches")).body[0].other, null);
+});
+
 test("Suche: Teilwörter, kurze Begriffe und Sonderzeichen", async () => {
   const u = await user("hanna");
   await u("POST", "/entries", { title: "Einsatz von KI im Verein", body: "Notizen", scope: "user" });

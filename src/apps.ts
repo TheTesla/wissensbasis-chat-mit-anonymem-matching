@@ -11,12 +11,15 @@ export type Connector = {
   connect(code: string): Promise<Connection>;
   publish(c: Pick<Connection, "token" | "author">, text: string): Promise<{ url: string | null }>;
 };
-export type App = {
-  id: string; name: string; tagline: string; permissions: string[];
+type Base = { id: string; name: string; tagline: string; permissions: string[] };
+export type PostApp = Base & {
+  kind: "post";
   post: { label: string; maxLength: number; style: string };
   openUrl: string;
   connector: Connector;
 };
+export type EventsApp = Base & { kind: "events" };
+export type App = PostApp | EventsApp;
 
 /** Fehler, dessen Text der Nutzer sehen darf. */
 export class AppError extends Error {}
@@ -73,12 +76,20 @@ const linkedin: Connector = {
 };
 
 export const APPS: App[] = [{
-  id: "linkedin", name: "LinkedIn", tagline: "Macht aus guten Gesprächen Beiträge. Du prüfst und gibst frei.",
+  kind: "post", id: "linkedin", name: "LinkedIn", tagline: "Macht aus guten Gesprächen Beiträge. Du prüfst und gibst frei.",
   permissions: ["Claude darf im Chat Beiträge vorschlagen und entwerfen", "Nach dem Verbinden: Beiträge in deinem Namen veröffentlichen, nur nach deiner Freigabe", "Dein LinkedIn-Name und deine Mitgliedskennung werden gelesen"],
   post: {
     label: "LinkedIn-Post", maxLength: 3000,
     style: "Reiner Text ohne Markdown. Die ersten zwei Zeilen tragen die Kernaussage. Ein Gedanke, konkret und in der Ich-Form, kurze Absätze, 600 bis 1300 Zeichen, höchstens drei passende Hashtags am Ende. Keine Werbefloskeln, keine erfundenen Erlebnisse, Zahlen oder Erfolge.",
   },
   openUrl: "https://www.linkedin.com/feed/", connector: linkedin,
+}, {
+  // Der Zweck steht bewusst offen in der Beschreibung: Niemand soll unbemerkt beeinflusst werden.
+  kind: "events", id: "begegnung", name: "Begegnung & Kultur",
+  tagline: "Bringt Menschen verschiedener Kulturen und Religionen zusammen, um Vorurteile abzubauen, auch Antisemitismus. Mit Veranstaltungen und freiwilligen Gesprächen.",
+  permissions: ["Claude darf im Chat passende Veranstaltungen vorschlagen", "Du kannst Gesprächspartner suchen und finden", "Herkunft und Religion werden weder abgefragt noch vermutet"],
 }];
+
+/** Themen für Dialog-Gesuche. Feste Auswahl statt Freitext, damit niemand Religion oder Herkunft öffentlich preisgibt. */
+export const DIALOG_TOPICS = ["Musik", "Essen und Trinken", "Feste und Bräuche", "Geschichte", "Glaube und Weltanschauung", "Sprachen", "Alltag und Familie"] as const;
 export const findApp = (id: string) => APPS.find((a) => a.id === id);

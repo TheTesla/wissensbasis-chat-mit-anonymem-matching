@@ -3,8 +3,8 @@ import { createHash, createHmac, randomBytes, randomUUID, scrypt, timingSafeEqua
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { ENTRY_COLS, VISIBLE, getEntry, openDb, searchEntries, type Entry, type Seek } from "./db.ts";
-import { APPS, AppError, findApp } from "./apps.ts";
+import { ENTRY_COLS, EVENTS, VISIBLE, getEntry, openDb, searchEntries, upcomingEvents, type Entry, type Seek } from "./db.ts";
+import { APPS, AppError, DIALOG_TOPICS, findApp } from "./apps.ts";
 import { anonymize, chat, claudeError } from "./claude.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -134,6 +134,15 @@ export function createApp(dbPath: string) {
     const id = randomUUID();
     db.prepare("INSERT INTO seeks (id, key_hash, alias, title, body) VALUES (?, ?, ?, ?, ?)")
       .run(id, res.locals.key, b.alias, b.topic, b.description);
+    res.status(201).json({ id });
+  });
+  anon.post("/dialogs", (req, res) => {
+    const b = z.object({ topics: z.array(z.enum(DIALOG_TOPICS)).min(1).max(DIALOG_TOPICS.length), alias: Alias }).parse(req.body);
+    redeemTicket(req.body.ticket, "publish");
+    const id = randomUUID(), topics = DIALOG_TOPICS.filter((t) => b.topics.includes(t)).join(", ");
+    db.prepare("INSERT INTO seeks (id, key_hash, alias, title, body) VALUES (?, ?, ?, ?, ?)")
+      .run(id, res.locals.key, b.alias, `Dialog: ${topics}`, "Möchte Menschen mit anderem kulturellen oder religiösen Hintergrund kennenlernen und sich austauschen.");
+    db.prepare("INSERT INTO dialog_seeks VALUES (?)").run(id);
     res.status(201).json({ id });
   });
   anon.delete("/seeks/:id", (req, res) => {
@@ -383,13 +392,57 @@ export function createApp(dbPath: string) {
     res.status(204).end();
   });
 
+  // ---------- Begegnung & Kultur ----------
+  app.get("/api/events", (_req, res) => {
+    const mine = db.prepare(`${EVENTS} AND v.org_id IN (SELECT org_id FROM members WHERE user_id = ?) ORDER BY v.day, v.time`).all(res.locals.user);
+    res.json({ events: upcomingEvents(db), mine });
+  });
+  app.post("/api/orgs/:id/events", (req, res) => {
+    const b = z.object({
+      title: text(150), body: text(3000), day: z.iso.date(), time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/), place: text(200),
+      url: z.url({ protocol: /^https?$/ }).max(500).nullish(),
+    }).parse(req.body);
+    requireMember(res.locals.user, req.params.id);
+    if (b.day < today()) throw new HttpError(400, "Das Datum liegt in der Vergangenheit.");
+    if (!db.prepare("SELECT 1 FROM org_profiles WHERE org_id = ?").get(req.params.id))
+      throw new HttpError(400, "Legt zuerst ein öffentliches Organisationsprofil an, damit klar ist, wer einlädt.");
+    limit(`event:${req.params.id}`, 20, DAY);
+    db.prepare("DELETE FROM events WHERE day < date('now', '-1 day')").run();
+    db.prepare("INSERT INTO events (id, org_id, title, body, day, time, place, url) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(randomUUID(), req.params.id, b.title, b.body, b.day, b.time, b.place, b.url ?? null);
+    res.status(201).end();
+  });
+  app.delete("/api/events/:id", (req, res) => {
+    const e = db.prepare("SELECT org_id FROM events WHERE id = ?").get(req.params.id);
+    if (!e) throw new HttpError(404, "Die Veranstaltung gibt es nicht mehr.");
+    if (!isModerator(res.locals.user)) requireMember(res.locals.user, e.org_id as string);
+    db.prepare("DELETE FROM events WHERE id = ?").run(req.params.id);
+    res.status(204).end();
+  });
+  app.get("/api/moderation/events", (_req, res) => { res.json(db.prepare(`${EVENTS} AND v.approved = 0 ORDER BY v.day`).all()); });
+  app.post("/api/moderation/events/:id", (req, res) => {
+    const { approve } = z.object({ approve: z.boolean() }).parse(req.body);
+    const sql = approve ? "UPDATE events SET approved = 1 WHERE id = ?" : "DELETE FROM events WHERE id = ? AND approved = 0";
+    if (!db.prepare(sql).run(req.params.id).changes) throw new HttpError(404, "Die Veranstaltung gibt es nicht mehr.");
+    res.status(204).end();
+  });
+  // Offene Dialog-Gesuche mit je einem Ticket, um anonym Interesse zu melden.
+  app.get("/api/dialogs", (_req, res) => {
+    const rows = db.prepare("SELECT s.id, s.title FROM seeks s JOIN dialog_seeks d ON d.seek_id = s.id ORDER BY random() LIMIT 30").all();
+    res.json({ topics: DIALOG_TOPICS, dialogs: rows.map((s) => ({ ...s, ticket: issueTicket(`contact:${s.id}`) })) });
+  });
+
   // ---------- Apps ----------
   app.get("/api/apps", (_req, res) => {
-    res.json(APPS.map(({ connector, ...a }) => ({ ...a, post: { label: a.post.label, maxLength: a.post.maxLength }, connectable: connector.configured() })));
+    res.json(APPS.map((app) => {
+      if (app.kind !== "post") return app;
+      const { connector, ...a } = app;
+      return { ...a, post: { label: a.post.label, maxLength: a.post.maxLength }, connectable: connector.configured() };
+    }));
   });
   const connectable = (id: string) => {
     const a = findApp(id);
-    if (!a) throw new HttpError(404, "Diese App gibt es nicht.");
+    if (a?.kind !== "post") throw new HttpError(404, "Diese App gibt es nicht.");
     if (!a.connector.configured()) throw new HttpError(409, `Der Betreiber hat die Verbindung zu ${a.name} nicht eingerichtet.`);
     return a;
   };

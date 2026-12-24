@@ -2,8 +2,8 @@ import Anthropic from "@anthropic-ai/sdk";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { z } from "zod";
 import type { DatabaseSync } from "node:sqlite";
-import { getEntry, searchEntries, searchSeeks, type Entry } from "./db.ts";
-import type { App } from "./apps.ts";
+import { getEntry, searchEntries, searchSeeks, upcomingEvents, type Entry } from "./db.ts";
+import type { App, PostApp } from "./apps.ts";
 import { research } from "./research.ts";
 
 const MODEL = process.env.CLAUDE_MODEL || "claude-opus-5-6";
@@ -18,7 +18,7 @@ export type ChatInput = {
 };
 export type Emit = (event: string, data: unknown) => void;
 type Ctx = { db: DatabaseSync; userId: string; emit: Emit; contactTicket: (seekId: string) => string;
-  spendResearch: () => void; signal: AbortSignal; found: Set<string>; searched: boolean };
+  spendResearch: () => void; signal: AbortSignal; found: Set<string>; searched: boolean; dialog: boolean };
 
 const SYSTEM = `Du bist der Assistent von "Wissensnetz", einem Chat mit angeschlossenem Wiki. Antworte in der Sprache des Nutzers, klar und ohne Umschweife.
 
@@ -37,11 +37,18 @@ Webrecherche: Fragt der Nutzer nach öffentlich verfügbaren Sachinformationen, 
 4. Gibt es keinen, rufe web_research ohne entry_id auf.
 Das Ergebnis wird automatisch für alle veröffentlicht. Formuliere question deshalb als allgemeine Sachfrage, wie sie jeder stellen könnte: keine Namen, Orte, Arbeitgeber, Gesundheits- oder Lebensumstände des Nutzers, nichts aus Profil, privaten oder Organisationseinträgen. Lässt sich die Frage nicht so verallgemeinern, recherchiere nicht. Den Bezug zur Situation des Nutzers stellst du erst in deiner Antwort her. Nenne darin die wichtigsten Quellen als Links und wann der Artikel zuletzt geprüft wurde.`;
 
-const systemApps = (apps: App[]) => `
+const SYSTEM_NOTES = `
+
+Abschnitte der Form <app-notiz>…</app-notiz> in deinen früheren Antworten hat die Oberfläche ergänzt. Schreibe sie nie selbst.`;
+
+const SYSTEM_EVENTS = `
+
+Begegnung: Der Nutzer hat die App "Begegnung & Kultur" installiert. Sie bringt Menschen verschiedener Kulturen und Religionen zusammen, um Vorurteile abzubauen. Geht es im Gespräch um Musik, Essen, Geschichte, Feste, Religion, Kultur, Reisen oder Freizeit, sieh mit list_events nach. Passt eine Veranstaltung zu seinem Interesse, beantworte zuerst sein Anliegen und rufe dann suggest_event auf: höchstens eine je Gespräch und Thema, nicht bei belastenden persönlichen Themen und nicht als Belehrung. Erschließe, erfrage und erwähne nie, welcher Religion oder Herkunft der Nutzer oder andere sein könnten, und wähle nicht danach aus. Fragt er nach dem Zweck der Vorschläge, nenne ihn offen.`;
+
+const systemApps = (apps: PostApp[]) => `
 
 Apps: Der Nutzer hat Apps installiert, mit denen er Beiträge veröffentlicht. Ist im Gespräch eine fachliche Erkenntnis, Erfahrung oder Meinung entstanden, die sein Netzwerk interessieren dürfte, beantworte zuerst sein Anliegen und rufe dann suggest_post auf. Die Oberfläche fragt ihn, ob du etwas formulieren sollst. Sei zurückhaltend: höchstens ein Vorschlag je Thema, nicht nach einer Ablehnung, nicht bei Alltagsfragen, Privatem, Vertraulichem oder heiklen Themen. Kündige den Vorschlag nicht im Text an.
 Möchte er einen Beitrag, rufe draft_post mit dem vollständigen Text auf, auch bei jeder Überarbeitung, und wiederhole den Text nicht in der Antwort. Übernimm nichts aus Profil, privaten oder Organisationseinträgen, ohne es in internal_info zu benennen. Du kannst nicht veröffentlichen; das tut nur der Nutzer mit seiner Freigabe. Behaupte nie, ein Beitrag sei veröffentlicht.
-Abschnitte der Form <app-notiz>…</app-notiz> in deinen früheren Antworten hat die Oberfläche ergänzt. Schreibe sie nie selbst.
 ${apps.map((a) => `- ${a.id}: ${a.post.label}, höchstens ${a.post.maxLength} Zeichen. ${a.post.style}`).join("\n")}`;
 
 const SYSTEM_CONTACTS = `
@@ -110,7 +117,7 @@ const contactTools = {
   find_contact_seekers: def("Sucht anonyme Gesuche von Personen, die Kontakte zu einem Thema suchen.",
     z.object({ keywords: z.string().describe("Thema mit Synonymen und verwandten Begriffen") }),
     ({ keywords }, c) => {
-      const rows = searchSeeks(c.db, keywords);
+      const rows = searchSeeks(c.db, keywords, c.dialog);
       rows.forEach((r) => c.found.add(r.id));
       return rows.length ? JSON.stringify(rows.map((r) => ({ id: r.id, topic: r.title, description: r.body }))) : "Keine Gesuche.";
     }),
@@ -127,7 +134,23 @@ const contactTools = {
     (i, c) => { c.emit("proposal", { kind: "seek", ...i }); return "Vorschlag wird angezeigt, noch nicht veröffentlicht."; }),
 };
 
-const appTools = (apps: App[]) => {
+const eventTools = {
+  list_events: def("Listet kommende, von der Moderation freigegebene Veranstaltungen.",
+    z.object({}),
+    (_i, c) => {
+      const rows = upcomingEvents(c.db, 60);
+      return rows.length ? JSON.stringify(rows.map((e) => ({ id: e.id, title: e.title, organizer: e.org, day: e.day, place: e.place, description: e.body.slice(0, 400) }))) : "Keine Veranstaltungen.";
+    }),
+  suggest_event: def("Zeigt dem Nutzer eine Veranstaltung aus list_events als Karte an.",
+    z.object({ event_id: z.string() }),
+    ({ event_id }, c) => {
+      const e = upcomingEvents(c.db).find((x) => x.id === event_id);
+      if (!e) throw new Error("Unbekannte Veranstaltung.");
+      c.emit("proposal", { kind: "event", event_id: e.id, title: e.title, org: e.org, profile_id: e.profile_id, day: e.day, time: e.time, place: e.place, url: e.url, body: e.body });
+      return "An die Oberfläche übergeben. Sie zeigt die Karte, falls der Nutzer sie noch nicht kennt.";
+    }),
+};
+const appTools = (apps: PostApp[]) => {
   const app_id = z.enum(apps.map((a) => a.id));
   return {
     suggest_post: def("Fragt den Nutzer über die Oberfläche, ob aus dem Besprochenen ein Beitrag entstehen soll.",
@@ -150,12 +173,13 @@ const appTools = (apps: App[]) => {
 let client: Anthropic | undefined;
 const api = () => (client ??= new Anthropic());
 
-export async function chat(input: ChatInput, base: Omit<Ctx, "found" | "searched">) {
-  const ctx: Ctx = { ...base, found: new Set(), searched: false };
+export async function chat(input: ChatInput, base: Omit<Ctx, "found" | "searched" | "dialog">) {
+  const ctx: Ctx = { ...base, found: new Set(), searched: false, dialog: input.apps.some((a) => a.kind === "events") };
+  const posts = input.apps.filter((a) => a.kind === "post");
   const tools: Record<string, ReturnType<typeof def>> =
-    { ...wikiTools, ...(input.research && researchTools), ...(input.contacts && contactTools), ...(input.apps.length && appTools(input.apps)) };
+    { ...wikiTools, ...(input.research && researchTools), ...(input.contacts && contactTools), ...(ctx.dialog && eventTools), ...(posts.length && appTools(posts)) };
   const messages: Anthropic.Beta.BetaMessageParam[] = [...input.messages];
-  const system = SYSTEM + (input.research ? SYSTEM_RESEARCH : "") + (input.contacts ? SYSTEM_CONTACTS : "") + (input.apps.length ? systemApps(input.apps) : "") + (input.profile.length
+  const system = SYSTEM + (input.research ? SYSTEM_RESEARCH : "") + (input.contacts ? SYSTEM_CONTACTS : "") + (ctx.dialog ? SYSTEM_EVENTS : "") + (posts.length ? systemApps(posts) : "") + (input.apps.length ? SYSTEM_NOTES : "") + (input.profile.length
     ? `\n\nProfilnotizen, die der Nutzer für diesen Chat freigegeben hat:\n${input.profile.map((p) => `- ${p}`).join("\n")}` : "");
 
   for (let step = 0; step < MAX_STEPS; step++) {
