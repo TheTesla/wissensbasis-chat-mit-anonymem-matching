@@ -1,0 +1,65 @@
+// Einfache Attrappe der Claude API für Tests und Demo. Reagiert auf Stichwörter, denkt nicht.
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+
+type Block = { type: string; text?: string; name?: string; input?: unknown; content?: unknown };
+type Body = { stream?: boolean; system: string; tools?: { name: string }[]; messages: { role: string; content: string | Block[] }[] };
+const text = (t: string) => ({ blocks: [{ type: "text", text: t }], stop: "end_turn" });
+const call = (name: string, input: unknown) => ({ blocks: [{ type: "tool_use", id: `toolu_${Math.random().toString(36).slice(2)}`, name, input }], stop: "tool_use" });
+
+function answer(b: Body) {
+  if (!b.stream) {
+    const { title, body } = JSON.parse(b.messages[0].content as string);
+    return text(JSON.stringify({ title, body: body.replace(/\b(in|aus) [A-ZÄÖÜ]\p{L}+/gu, "$1 einer Stadt"), removed: ["Ortsangaben"], risks: [] }));
+  }
+  const has = (n: string) => b.tools?.some((t) => t.name === n);
+  const lastUser = b.messages.findLastIndex((m) => typeof m.content === "string");
+  const q = b.messages[lastUser].content as string;
+  const done = b.messages.slice(lastUser + 1).flatMap((m) => m.content as Block[]);
+  const result = (name: string) => {
+    const i = done.findIndex((x) => x.name === name);
+    return i < 0 ? undefined : String(done.slice(i).find((x) => x.type === "tool_result")?.content);
+  };
+  const words = (q.match(/\p{L}{5,}/gu) ?? ["nichts"]).join(" ");
+  if (/^ich suche/i.test(q) && has("propose_contact_seek") && !result("propose_contact_seek"))
+    return call("propose_contact_seek", { topic: q.replace(/^ich suche /i, "").slice(0, 80), description: q });
+  if (has("find_contact_seekers")) {
+    const r = result("find_contact_seekers");
+    if (r === undefined) return call("find_contact_seekers", { keywords: words });
+    if (r.startsWith("[") && result("suggest_contact") === undefined) return call("suggest_contact", { seek_id: JSON.parse(r)[0].id });
+  }
+  if (/merk|wiki/i.test(q) && !result("propose_wiki_entry")) return call("propose_wiki_entry", { title: words.slice(0, 50), body: q });
+  const found = result("wiki_search");
+  if (found === undefined) return call("wiki_search", { query: words });
+  const titles = found.startsWith("[") ? JSON.parse(found).map((e: { title: string }) => `[[${e.title}]]`).join(", ") : "nichts";
+  return text(`**Demo-Antwort** ohne echtes Modell. Im Wiki gefunden: ${titles}.`);
+}
+
+export async function startMock() {
+  const requests: Body[] = [];
+  const server = createServer(async (req, res) => {
+    let raw = "";
+    for await (const c of req) raw += c;
+    const body = JSON.parse(raw) as Body;
+    requests.push(body);
+    const { blocks, stop } = answer(body);
+    const msg = { id: "msg_mock", type: "message", role: "assistant", model: "mock", stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } };
+    if (!body.stream) return void res.setHeader("content-type", "application/json").end(JSON.stringify({ ...msg, content: blocks, stop_reason: stop }));
+    res.setHeader("content-type", "text/event-stream");
+    const ev = (type: string, d: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...d })}\n\n`);
+    ev("message_start", { message: { ...msg, content: [], stop_reason: null } });
+    blocks.forEach((b: any, index) => {
+      ev("content_block_start", { index, content_block: b.type === "text" ? { type: "text", text: "" } : { ...b, input: {} } });
+      const deltas = b.type === "text" ? b.text.match(/.{1,12}/gsu).map((t: string) => ({ type: "text_delta", text: t })) : [{ type: "input_json_delta", partial_json: JSON.stringify(b.input) }];
+      for (const delta of deltas) ev("content_block_delta", { index, delta });
+      ev("content_block_stop", { index });
+    });
+    ev("message_delta", { delta: { stop_reason: stop, stop_sequence: null }, usage: { output_tokens: 1 } });
+    ev("message_stop", {});
+    res.end();
+  });
+  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+  process.env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  process.env.ANTHROPIC_API_KEY = "mock";
+  return { server, requests };
+}

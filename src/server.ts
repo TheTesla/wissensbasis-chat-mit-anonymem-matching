@@ -1,0 +1,359 @@
+import express, { type Request, type Response, type NextFunction } from "express";
+import { createHash, createHmac, randomBytes, randomUUID, scrypt, timingSafeEqual } from "node:crypto";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
+import { z } from "zod";
+import { ENTRY_COLS, VISIBLE, getEntry, openDb, searchEntries, type Entry, type Seek } from "./db.ts";
+import { anonymize, chat, claudeError } from "./claude.ts";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+const kdf = promisify(scrypt) as (pw: string, salt: string, len: number) => Promise<Buffer>;
+const today = () => new Date().toISOString().slice(0, 10);
+const DAY = 86_400_000;
+
+class HttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) { super(message); this.status = status; }
+}
+const text = (max: number) => z.string().trim().min(1).max(max);
+const Credentials = z.object({ name: z.string().trim().regex(/^[\p{L}\p{N}_.-]{3,30}$/u), password: z.string().min(10).max(200) });
+const EntryIn = z.object({
+  title: text(200), body: text(50_000),
+  scope: z.enum(["user", "org", "public"]), org_id: z.string().nullish(),
+});
+const Alias = text(40);
+
+export function createApp(dbPath: string) {
+  const db = openDb(dbPath);
+  const app = express();
+  const dailyLimit = Number(process.env.DAILY_LIMIT || 100);
+  // Bewusst nur im Speicher: Weder Tickets noch Zähler sollen später Konten und Schlüssel verknüpfen lassen.
+  const ticketSecret = randomBytes(32);
+  const counters = new Map<string, { n: number; reset: number }>();
+
+  function limit(key: string, max: number, windowMs: number) {
+    const now = Date.now();
+    if (counters.size > 10_000) for (const [k, c] of counters) if (c.reset < now) counters.delete(k);
+    let c = counters.get(key);
+    if (!c || c.reset < now) counters.set(key, (c = { n: 0, reset: now + windowMs }));
+    if (++c.n > max) throw new HttpError(429, "Zu viele Versuche. Bitte später erneut versuchen.");
+  }
+
+  // Einmal-Tickets: Ein angemeldeter Nutzer holt eines und löst es OHNE Anmeldung ein.
+  // Es belegt "darf anonym schreiben", enthält aber keine Nutzerkennung.
+  function issueTicket(purpose: string) {
+    const payload = `${purpose}.${Date.now() + DAY}.${randomBytes(12).toString("hex")}`;
+    return `${payload}.${createHmac("sha256", ticketSecret).update(payload).digest("hex")}`;
+  }
+  function redeemTicket(ticket: unknown, purpose: string) {
+    const [p, exp, nonce, mac] = String(ticket).split(".");
+    const want = createHmac("sha256", ticketSecret).update(`${p}.${exp}.${nonce}`).digest();
+    const got = Buffer.from(mac ?? "", "hex");
+    if (got.length !== want.length || !timingSafeEqual(got, want) || p !== purpose || Number(exp) < Date.now())
+      throw new HttpError(403, "Ticket ungültig oder abgelaufen.");
+    db.prepare("DELETE FROM used_tickets WHERE expires < ?").run(Date.now());
+    if (!db.prepare("INSERT OR IGNORE INTO used_tickets VALUES (?, ?)").run(nonce, Number(exp)).changes)
+      throw new HttpError(403, "Ticket wurde bereits verwendet.");
+  }
+
+  app.disable("x-powered-by");
+  app.use((_req, res, next) => {
+    // Keine externen Bilder/Verbindungen: sonst könnten fremde Wiki-Inhalte Daten abfließen lassen.
+    res.set({
+      "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+      "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
+    });
+    next();
+  });
+  app.use(express.static(root + "public"));
+  app.get("/vendor/marked.js", (_q, r) => r.sendFile(root + "node_modules/marked/lib/marked.esm.js"));
+  app.get("/vendor/purify.js", (_q, r) => r.sendFile(root + "node_modules/dompurify/dist/purify.es.mjs"));
+  app.use("/api", express.json({ limit: "2mb" }), (_q, r, next) => { r.set("Cache-Control", "no-store"); next(); });
+
+  // ---------- Konto ----------
+  const newSession = (userId: string) => {
+    const token = randomBytes(32).toString("hex");
+    db.prepare("DELETE FROM sessions WHERE expires < ?").run(Date.now());
+    db.prepare("INSERT INTO sessions VALUES (?, ?, ?)").run(sha(token), userId, Date.now() + 30 * DAY);
+    return token;
+  };
+  app.post("/api/register", async (req, res) => {
+    limit(`reg:${req.ip}`, 20, DAY);
+    const { name, password } = Credentials.parse(req.body);
+    const salt = randomBytes(16).toString("hex");
+    const pw = `${salt}:${(await kdf(password, salt, 64)).toString("hex")}`;
+    const id = randomUUID();
+    if (!db.prepare("INSERT OR IGNORE INTO users VALUES (?, ?, ?)").run(id, name, pw).changes)
+      throw new HttpError(409, "Dieser Name ist vergeben.");
+    res.status(201).json({ token: newSession(id) });
+  });
+  app.post("/api/login", async (req, res) => {
+    const { name, password } = z.object({ name: z.string().max(200), password: z.string().max(200) }).parse(req.body);
+    limit(`login:${req.ip}:${name.toLowerCase()}`, 10, 15 * 60_000);
+    const u = db.prepare("SELECT id, pw FROM users WHERE name = ?").get(name.trim()) as { id: string; pw: string } | undefined;
+    const [salt, hash] = (u?.pw ?? `x:${"0".repeat(128)}`).split(":");
+    const ok = timingSafeEqual(await kdf(password, salt, 64), Buffer.from(hash, "hex"));
+    if (!u || !ok) throw new HttpError(401, "Name oder Passwort stimmt nicht.");
+    res.json({ token: newSession(u.id) });
+  });
+
+  // ---------- Anonymer Bereich: nur Schlüssel, nie ein Konto ----------
+  const anon = express.Router();
+  app.use("/api/anon", anon);
+  anon.use((req, res, next) => {
+    if (req.get("authorization")) throw new HttpError(400, "Anonyme Aufrufe dürfen keine Anmeldung enthalten.");
+    const key = req.get("x-anon-key") ?? "";
+    if (!/^[0-9a-f]{64}$/.test(key)) throw new HttpError(401, "Anonymer Schlüssel fehlt.");
+    res.locals.key = sha(key);
+    next();
+  });
+  anon.post("/entries", (req, res) => {
+    const b = z.object({ title: text(200), body: text(50_000) }).parse(req.body);
+    redeemTicket(req.body.ticket, "publish");
+    const id = randomUUID();
+    db.prepare("INSERT INTO entries (id, scope, key_hash, title, body, updated) VALUES (?, 'public', ?, ?, ?, ?)")
+      .run(id, res.locals.key, b.title, b.body, today());
+    res.status(201).json({ id });
+  });
+  anon.delete("/entries/:id", (req, res) => {
+    if (!db.prepare("DELETE FROM entries WHERE id = ? AND key_hash = ?").run(req.params.id, res.locals.key).changes)
+      throw new HttpError(404, "Nicht gefunden.");
+    res.status(204).end();
+  });
+  anon.post("/seeks", (req, res) => {
+    const b = z.object({ topic: text(120), description: text(1000), alias: Alias }).parse(req.body);
+    redeemTicket(req.body.ticket, "publish");
+    const id = randomUUID();
+    db.prepare("INSERT INTO seeks (id, key_hash, alias, title, body) VALUES (?, ?, ?, ?, ?)")
+      .run(id, res.locals.key, b.alias, b.topic, b.description);
+    res.status(201).json({ id });
+  });
+  anon.delete("/seeks/:id", (req, res) => {
+    if (!db.prepare("DELETE FROM seeks WHERE id = ? AND key_hash = ?").run(req.params.id, res.locals.key).changes)
+      throw new HttpError(404, "Nicht gefunden.");
+    res.status(204).end();
+  });
+
+  type Match = {
+    id: string; guest_hash: string; guest_alias: string; seeker_ok: number | null; guest_ok: number | null;
+    key_hash: string; alias: string; topic: string;
+  };
+  const MATCH = `SELECT m.*, s.key_hash, s.alias, s.title AS topic FROM matches m JOIN seeks s ON s.id = m.seek_id`;
+  const view = (m: Match, key: string) => {
+    const seeker = m.key_hash === key;
+    const matched = m.seeker_ok === 1 && m.guest_ok === 1;
+    return {
+      id: m.id, topic: m.topic, role: seeker ? "seeker" : "guest", matched,
+      mine: seeker ? m.seeker_ok : m.guest_ok,
+      // Die Entscheidung der Gegenseite (auch ein Nein) wird nie preisgegeben, der Alias erst beim Match.
+      other: matched ? (seeker ? m.guest_alias : m.alias) : null,
+    };
+  };
+  const ownMatch = (id: string, key: string) => {
+    const m = db.prepare(`${MATCH} WHERE m.id = ? AND (s.key_hash = ? OR m.guest_hash = ?)`).get(id, key, key) as Match | undefined;
+    if (!m) throw new HttpError(404, "Nicht gefunden.");
+    return m;
+  };
+  // Thema wurde angesprochen: Treffer anlegen. Die suchende Person sieht ihn sofort, aber ohne Angaben zur anderen.
+  anon.post("/matches", (req, res) => {
+    const { seek_id, alias } = z.object({ seek_id: z.uuid(), alias: Alias }).parse(req.body);
+    const seek = db.prepare("SELECT key_hash FROM seeks WHERE id = ?").get(seek_id) as Pick<Seek, "key_hash"> | undefined;
+    if (!seek) throw new HttpError(404, "Das Gesuch gibt es nicht mehr.");
+    redeemTicket(req.body.ticket, `contact:${seek_id}`);
+    const id = randomUUID();
+    db.prepare("INSERT INTO matches (id, seek_id, guest_hash, guest_alias) VALUES (?, ?, ?, ?)").run(id, seek_id, res.locals.key, alias);
+    res.status(201).json({ id });
+  });
+  anon.get("/matches", (_req, res) => {
+    const k = res.locals.key;
+    const rows = db.prepare(`${MATCH} WHERE s.key_hash = ? OR m.guest_hash = ?`).all(k, k) as Match[];
+    res.json(rows.map((m) => view(m, k)));
+  });
+  anon.post("/matches/:id/decision", (req, res) => {
+    const { ok } = z.object({ ok: z.boolean() }).parse(req.body);
+    const m = ownMatch(req.params.id, res.locals.key);
+    const col = m.key_hash === res.locals.key ? "seeker_ok" : "guest_ok";
+    db.prepare(`UPDATE matches SET ${col} = ? WHERE id = ?`).run(Number(ok), m.id);
+    res.json(view(ownMatch(m.id, res.locals.key), res.locals.key));
+  });
+  anon.delete("/matches/:id", (req, res) => {
+    db.prepare("DELETE FROM matches WHERE id = ?").run(ownMatch(req.params.id, res.locals.key).id);
+    res.status(204).end();
+  });
+  const openMatch = (id: string, key: string) => {
+    const m = ownMatch(id, key);
+    if (m.seeker_ok !== 1 || m.guest_ok !== 1) throw new HttpError(403, "Noch haben nicht beide zugestimmt.");
+    return m;
+  };
+  anon.get("/matches/:id/messages", (req, res) => {
+    const m = openMatch(req.params.id, res.locals.key);
+    const seeker = m.key_hash === res.locals.key;
+    const rows = db.prepare("SELECT n, from_seeker, body, sent FROM messages WHERE match_id = ? AND n > ? ORDER BY n LIMIT 500")
+      .all(m.id, Number(req.query.after) || 0) as { n: number; from_seeker: number; body: string; sent: number }[];
+    res.json(rows.map((r) => ({ n: r.n, mine: Boolean(r.from_seeker) === seeker, body: r.body, sent: r.sent })));
+  });
+  anon.post("/matches/:id/messages", (req, res) => {
+    const { body } = z.object({ body: text(4000) }).parse(req.body);
+    const m = openMatch(req.params.id, res.locals.key);
+    limit(`msg:${res.locals.key}`, 60, 60_000);
+    db.prepare("INSERT INTO messages (match_id, from_seeker, body, sent) VALUES (?, ?, ?, ?)")
+      .run(m.id, Number(m.key_hash === res.locals.key), body, Date.now());
+    res.status(201).end();
+  });
+
+  // ---------- Ab hier nur mit Konto ----------
+  app.use("/api", (req, res, next) => {
+    const token = req.get("authorization")?.replace(/^Bearer /, "") ?? "";
+    const s = db.prepare("SELECT user_id FROM sessions WHERE token_hash = ? AND expires > ?").get(sha(token), Date.now());
+    if (!s) throw new HttpError(401, "Bitte anmelden.");
+    res.locals.user = s.user_id;
+    res.locals.session = sha(token);
+    next();
+  });
+  const orgsOf = (user: string) =>
+    db.prepare("SELECT o.id, o.name, o.invite FROM orgs o JOIN members m ON m.org_id = o.id WHERE m.user_id = ? ORDER BY o.name").all(user);
+  const requireMember = (user: string, org: string | null | undefined) => {
+    if (!org || !db.prepare("SELECT 1 FROM members WHERE org_id = ? AND user_id = ?").get(org, user))
+      throw new HttpError(403, "Du gehörst nicht zu dieser Organisation.");
+  };
+  const dropEmptyOrgs = () => db.exec("DELETE FROM orgs WHERE id NOT IN (SELECT org_id FROM members)");
+  const spend = (user: string) => {
+    const r = db.prepare("INSERT INTO usage VALUES (?, ?, 1) ON CONFLICT DO UPDATE SET n = n + 1 RETURNING n").get(user, today());
+    if (Number(r!.n) > dailyLimit) throw new HttpError(429, "Dein Tageskontingent ist aufgebraucht.");
+  };
+
+  app.get("/api/me", (_req, res) => {
+    const u = db.prepare("SELECT id, name FROM users WHERE id = ?").get(res.locals.user);
+    res.json({ ...u, orgs: orgsOf(res.locals.user) });
+  });
+  app.post("/api/logout", (_req, res) => {
+    db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(res.locals.session);
+    res.status(204).end();
+  });
+  app.delete("/api/me", (_req, res) => {
+    // Organisationswissen bleibt ohne Autor erhalten; alles andere wird gelöscht.
+    db.prepare("DELETE FROM entries WHERE owner_id = ? AND scope <> 'org'").run(res.locals.user);
+    db.prepare("DELETE FROM users WHERE id = ?").run(res.locals.user);
+    dropEmptyOrgs();
+    res.status(204).end();
+  });
+  app.post("/api/orgs", (req, res) => {
+    const { name } = z.object({ name: text(80) }).parse(req.body);
+    limit(`org:${res.locals.user}`, 10, DAY);
+    const id = randomUUID();
+    db.prepare("INSERT INTO orgs VALUES (?, ?, ?)").run(id, name, randomBytes(12).toString("base64url"));
+    db.prepare("INSERT INTO members VALUES (?, ?)").run(id, res.locals.user);
+    res.status(201).json(orgsOf(res.locals.user));
+  });
+  app.post("/api/orgs/join", (req, res) => {
+    const { invite } = z.object({ invite: text(100) }).parse(req.body);
+    const o = db.prepare("SELECT id FROM orgs WHERE invite = ?").get(invite);
+    if (!o) throw new HttpError(404, "Einladungscode unbekannt.");
+    db.prepare("INSERT OR IGNORE INTO members VALUES (?, ?)").run(o.id, res.locals.user);
+    res.json(orgsOf(res.locals.user));
+  });
+  app.delete("/api/orgs/:id/membership", (req, res) => {
+    db.prepare("DELETE FROM members WHERE org_id = ? AND user_id = ?").run(req.params.id, res.locals.user);
+    dropEmptyOrgs();
+    res.json(orgsOf(res.locals.user));
+  });
+
+  // ---------- Wiki ----------
+  const show = (e: Entry, user: string) => ({
+    id: e.id, scope: e.scope, org_id: e.org_id, title: e.title, body: e.body, updated: e.updated,
+    author: e.key_hash ? "anonym" : e.author ?? "ehemaliges Mitglied",
+    owned: e.owner_id === user, editable: e.owner_id === user || e.scope === "org",
+  });
+  const visible = (user: string, id: string) => {
+    const e = getEntry(db, user, id);
+    if (!e) throw new HttpError(404, "Eintrag nicht gefunden.");
+    return e;
+  };
+  app.get("/api/entries", (req, res) => {
+    const u = res.locals.user;
+    const q = String(req.query.q ?? "").trim();
+    const rows = q ? searchEntries(db, u, q)
+      : db.prepare(`SELECT ${ENTRY_COLS} FROM entries e WHERE ${VISIBLE} ORDER BY e.updated DESC, e.title LIMIT 200`).all(u, u) as Entry[];
+    res.json(rows.filter((e) => !req.query.scope || e.scope === req.query.scope)
+      .map((e) => ({ ...show(e, u), body: e.body.slice(0, 200) })));
+  });
+  app.get("/api/entries/:id", (req, res) => { res.json(show(visible(res.locals.user, req.params.id), res.locals.user)); });
+  app.post("/api/entries", (req, res) => {
+    const b = EntryIn.parse(req.body);
+    if (b.scope === "org") requireMember(res.locals.user, b.org_id);
+    const id = randomUUID();
+    db.prepare("INSERT INTO entries (id, scope, owner_id, org_id, title, body, updated) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(id, b.scope, res.locals.user, b.scope === "org" ? b.org_id! : null, b.title, b.body, today());
+    res.status(201).json({ id });
+  });
+  app.put("/api/entries/:id", (req, res) => {
+    const b = EntryIn.parse(req.body);
+    const u = res.locals.user;
+    const e = visible(u, req.params.id);
+    const org = b.scope === "org" ? b.org_id ?? null : null;
+    if (!show(e, u).editable) throw new HttpError(403, "Diesen Eintrag darfst du nicht ändern.");
+    if (e.owner_id !== u && (b.scope !== e.scope || org !== e.org_id))
+      throw new HttpError(403, "Die Sichtbarkeit ändert nur, wer den Eintrag angelegt hat.");
+    if (org || b.scope === "org") requireMember(u, org);
+    db.prepare("UPDATE entries SET scope = ?, org_id = ?, title = ?, body = ?, updated = ? WHERE id = ?")
+      .run(b.scope, org, b.title, b.body, today(), e.id);
+    res.status(204).end();
+  });
+  app.delete("/api/entries/:id", (req, res) => {
+    const e = visible(res.locals.user, req.params.id);
+    if (e.owner_id !== res.locals.user) throw new HttpError(403, "Löschen darf nur, wer den Eintrag angelegt hat.");
+    db.prepare("DELETE FROM entries WHERE id = ?").run(e.id);
+    res.status(204).end();
+  });
+
+  // ---------- Claude ----------
+  app.post("/api/tickets", (_req, res) => {
+    limit(`ticket:${res.locals.user}`, 20, DAY);
+    res.json({ ticket: issueTicket("publish") });
+  });
+  app.post("/api/anonymize", async (req, res) => {
+    const b = z.object({ title: z.string().max(200), body: text(50_000) }).parse(req.body);
+    spend(res.locals.user);
+    try { res.json(await anonymize(b.title, b.body)); }
+    catch (e) { logClaude(e); throw new HttpError(502, claudeError(e)); }
+  });
+  app.post("/api/chat", async (req, res) => {
+    const input = z.object({
+      messages: z.array(z.object({ role: z.enum(["user", "assistant"]), content: text(200_000) })).min(1).max(1000)
+        .refine((m) => m[0].role === "user" && m.at(-1)!.role === "user", "Verlauf muss mit einer Nutzernachricht beginnen und enden."),
+      profile: z.array(z.string().max(1000)).max(200).default([]),
+      contacts: z.boolean().default(false),
+    }).parse(req.body);
+    spend(res.locals.user);
+    res.set({ "Content-Type": "text/event-stream", "X-Accel-Buffering": "no" });
+    res.flushHeaders();
+    const abort = new AbortController();
+    res.on("close", () => abort.abort());
+    const emit = (event: string, data: unknown) => { res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); };
+    try {
+      await chat(input, { db, userId: res.locals.user, emit, contactTicket: (id) => issueTicket(`contact:${id}`) }, abort.signal);
+      emit("done", {});
+    } catch (e) {
+      if (!abort.signal.aborted) { logClaude(e); emit("error", { text: claudeError(e) }); }
+    }
+    res.end();
+  });
+
+  app.use("/api", () => { throw new HttpError(404, "Unbekannter Endpunkt."); });
+  app.use((e: Error & { status?: number; type?: string }, _req: Request, res: Response, _next: NextFunction) => {
+    if (e instanceof z.ZodError)
+      return void res.status(400).json({ error: "Eingabe ungültig: " + e.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
+    if (e.type === "entity.too.large") return void res.status(413).json({ error: "Zu viel Inhalt. Bitte einen neuen Chat beginnen." });
+    const status = e instanceof HttpError || (e.status && e.status < 500) ? e.status! : 500;
+    if (status === 500) console.error(e);
+    res.status(status).json({ error: status === 500 ? "Interner Fehler." : e.message });
+  });
+  return { app, db };
+}
+
+// Nur Fehlertyp und Status protokollieren, keine Gesprächsinhalte.
+const logClaude = (e: unknown) => {
+  const x = e as { name?: string; constructor?: { name: string }; status?: number; requestID?: string };
+  console.error("Claude-Fehler:", x?.constructor?.name, x?.status ?? "", x?.requestID ?? "");
+};
