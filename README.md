@@ -76,13 +76,26 @@ Das Zugangstoken liegt nur im Browser und wird zum Veröffentlichen durch den Se
 
 Neue Apps werden in `src/apps.ts` beschrieben und per Pull Request aufgenommen. Code von Dritten wird nie zur Laufzeit geladen.
 
-### Begegnung & Kultur
+### Gemeinschafts-Apps
 
-Diese App bringt Menschen verschiedener Kulturen und Religionen zusammen, um Vorurteile abzubauen, auch Antisemitismus. Der Zweck steht offen in der App, und sie wirkt nur bei Nutzern, die sie selbst installieren.
+- **Begegnung & Vielfalt** bringt Menschen zusammen, die sich sonst selten begegnen, um Vorurteile abzubauen: gegen Antisemitismus, Rassismus und Queerfeindlichkeit.
+- **Queer verbunden** hilft LGBTQIA+ Personen, Anschluss zu finden und sich zu organisieren.
+
+Der Zweck steht offen in der App, und sie wirkt nur bei Nutzern, die sie selbst installieren. Weitere Gemeinschafts-Apps sind ein Eintrag in `src/apps.ts`.
 
 - **Veranstaltungen:** Organisationen mit öffentlichem Profil tragen sie ein. Sie erscheinen erst nach Freigabe durch ein Konto aus `MODERATORS`. Vor der Freigabe prüfen, ob die Organisation echt ist. Bei gefährdeten Gruppen genügt als Ort die Stadt.
-- **Gespräche:** Gesuche bestehen nur aus festen Themen. So veröffentlicht niemand Religion oder Herkunft. Kontakt entsteht wie überall nur, wenn beide zustimmen.
-- **Kein Profiling:** Religion und Herkunft haben kein Datenfeld. Claude ist angewiesen, sie weder zu erschließen noch zu erfragen.
+- **Gespräche:** Gesuche bestehen nur aus festen Themen. So veröffentlicht niemand ungewollt etwas über sich. Kontakt entsteht wie überall nur, wenn beide zustimmen.
+- **Kein Profiling:** Religion, Herkunft, sexuelle Orientierung und Geschlechtsidentität haben kein Datenfeld. Claude ist angewiesen, sie weder zu erschließen noch zu erfragen.
+- **Kein ungewolltes Outing:** Welche Apps jemand nutzt, steht nur im Browser. Die Kennung geht beim Chatten an Server und Claude API, der Server speichert sie nicht. Im Menü steht „Queer verbunden“ nur als „Verbunden“. Mitgliedschaften in Organisationen sind dagegen am Konto gespeichert.
+
+#### Auswertung und Anpassung
+
+- **Gemessen** wird mit freiwilligen Rückmeldungen: „Guter Vorschlag“ oder „Passt nicht“ an der Karte, und wie bereichernd ein Gespräch war. Gespeichert werden nur Monatssummen. Unter 10 Antworten zeigt die App keine Werte.
+- **Angepasst** wird allein, wie zurückhaltend vorgeschlagen wird (drei Stufen). Nach je 30 Rückmeldungen geht es eine Stufe hoch oder runter, wenn das Ergebnis statistisch klar ist (95-%-Intervall ganz über oder unter 50 %). Abschalten kann die Automatik Vorschläge nicht.
+- **Nachvollziehbar:** Stand und Änderungen sieht jeder in der App. Die Moderation kann die Stufe festhalten.
+- **Absichtlich nicht vorgesehen:** Wertungen je Veranstaltung oder Organisation, weil organisierte Negativstimmen sonst Angebote einer Minderheit verdrängen könnten, und das heimliche Messen von Einstellungen.
+
+**Grenze:** Das zeigt, ob Vorschläge passen und Gespräche gut laufen, nicht ob Antisemitismus, Rassismus oder Queerfeindlichkeit zurückgehen. Es antworten nur Freiwillige. Einen Wirkungsnachweis könnte nur eine begleitende Studie mit Einwilligung liefern.
 
 ## Melden und Moderation
 
@@ -111,6 +124,7 @@ Die Weboberfläche nutzt dieselbe API. Konto-Aufrufe senden `Authorization: Bear
 | `POST /api/entries/:id/report`, `/api/seeks/:id/report`, `/api/anon/matches/:id/report` | Melden |
 | `GET /api/moderation/reports`; `POST …/:id` | Moderation, `{remove}` |
 | `GET /api/events`, `DELETE …/:id`; `POST /api/orgs/:id/events`; `GET /api/moderation/events`, `POST …/:id` | Veranstaltungen, Freigabe mit `{approve}` |
+| `GET /api/evaluation`, `POST …/feedback`; `POST /api/anon/matches/:id/rating`; `POST /api/moderation/level` | Auswertung und Anpassung |
 | `GET /api/dialogs`; `POST /api/anon/dialogs` | Dialog-Gesuche |
 | `POST /api/tickets` | Ticket für anonymes Schreiben |
 | `POST /api/anon/entries`, `/seeks`, `/matches`; `DELETE …/:id` | Anonyme Beiträge, Gesuche, Treffer |
@@ -120,6 +134,7 @@ Die Weboberfläche nutzt dieselbe API. Konto-Aufrufe senden `Authorization: Bear
 
 - HTTPS über einen Reverse Proxy (`trust proxy` in Express setzen, sonst teilen sich alle Nutzer eine IP-Begrenzung) und dort keine IP-Adressen protokollieren.
 - Datenschutzerklärung, Auftragsverarbeitung mit Anthropic und eine rechtliche Prüfung nach DSGVO. Claude Opus 5.6 setzt eine Datenaufbewahrung von 30 Tagen bei Anthropic voraus; über `CLAUDE_MODEL` lässt sich ein anderes Modell wählen.
+- Wirksame Altersprüfung; „Queer verbunden“ weist bisher nur auf „ab 18“ hin. Für Jugendliche besser an betreute Angebote verweisen.
 - Altersgrenze, Beschwerdeweg und Fristen für Meldungen (Digital Services Act); Meldungen werden bisher nicht per E-Mail angekündigt.
 - Rollen in Organisationen und Prüfung ihrer Identität; derzeit darf jedes Mitglied alles, und jeder kann unter beliebigem Namen eine Organisation gründen.
 - Passwort-Rücksetzung; derzeit gibt es keine.

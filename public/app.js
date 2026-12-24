@@ -101,7 +101,7 @@ function sidebar() {
   return h("aside", {},
     h("div", { className: "brand" }, h("img", { src: "/icon.svg", alt: "", width: 28 }), "Wissensnetz"),
     h("button", { className: "primary", onclick: () => { convId = null; go("chat"); $("#input")?.focus(); } }, "Neuer Chat"),
-    h("nav", {}, nav("wiki", "Wiki"), nav("contacts", "Kontakte", waiting()), nav("profile", "Mein Profil"), nav("orgs", "Organisationen"), nav("apps", "Apps"), store.data.apps.begegnung && nav("events", "Begegnung"), me.moderator && nav("reports", "Moderation")),
+    h("nav", {}, nav("wiki", "Wiki"), nav("contacts", "Kontakte", waiting()), nav("profile", "Mein Profil"), nav("orgs", "Organisationen"), nav("apps", "Apps"), communities().filter((a) => store.data.apps[a.id]).map((a) => nav(`events:${a.id}`, a.nav)), me.moderator && nav("reports", "Moderation")),
     h("h3", {}, "Verlauf"),
     h("div", { className: "convs" }, store.data.convs.map((c) => h("div", { className: view === "chat" && c.id === convId ? "conv on" : "conv" },
       h("button", { onclick: () => { convId = c.id; go("chat"); } }, c.title),
@@ -115,10 +115,11 @@ function sidebar() {
 }
 function render() {
   if (!me) return renderLogin();
+  const [page, arg] = view.split(":");
   $("#app").replaceChildren(sidebar(), h("main", { id: "main" },
     h("button", { className: "burger icon", "aria-label": "Menü", onclick: () => $("#app").classList.toggle("menu") }, "☰"),
-    h("div", { id: "view", className: view })));
-  ({ chat: viewChat, wiki: viewWiki, contacts: viewContacts, profile: viewProfile, orgs: viewOrgs, apps: viewApps, events: viewEvents, reports: viewReports })[view]($("#view"));
+    h("div", { id: "view", className: page })));
+  ({ chat: viewChat, wiki: viewWiki, contacts: viewContacts, profile: viewProfile, orgs: viewOrgs, apps: viewApps, events: viewEvents, reports: viewReports })[page]($("#view"), arg);
 }
 const refreshSidebar = () => $("aside")?.replaceWith(sidebar());
 
@@ -224,7 +225,9 @@ function card(c) {
     c.done ? h("p", { className: "muted" }, c.done) : [h("p", {}, "Soll ich etwas formulieren? Veröffentlicht wird erst, wenn du es freigibst."), h("div", { className: "row" },
       h("button", { className: "primary", onclick: () => { if (running) return toast("Bitte die laufende Antwort abwarten."); done("angenommen"); send(`Ja, formuliere bitte einen ${appOf(c).post.label}: ${c.topic}`); } }, "Ja, formulieren"),
       h("button", { onclick: () => done("abgelehnt") }, "Nein danke"))]);
-  if (c.kind === "event") return h("section", { className: "card" }, h("small", { className: "muted" }, "Vorschlag der App „Begegnung & Kultur“"), eventInfo(c));
+  if (c.kind === "event") return h("section", { className: "card" }, h("small", { className: "muted" }, `Vorschlag der App „${appName(c.app)}“`), eventInfo(c),
+    c.done ? h("p", { className: "muted" }, c.done) : h("div", { className: "row" }, [["Guter Vorschlag", true], ["Passt nicht", false]].map(([t, helpful]) =>
+      h("button", { onclick: act(async () => { await api("POST", "/evaluation/feedback", { app: c.app, helpful }); done("Danke. Deine Antwort fließt nur anonym in die Auswertung ein."); }) }, t))));
   if (c.kind === "draft") return draftCard(c, done);
   if (c.kind === "entry") return box(`Wiki-Vorschlag: ${c.title}`, markdown(c.body), h("button", { className: "primary", onclick: () => editEntry({ title: c.title, body: c.body, scope: "user" }, () => done("Gespeichert")) }, "Prüfen und speichern"));
   if (c.kind === "profile") return box("Für dein Profil merken?", h("p", {}, c.text), h("button", { className: "primary", onclick: () => { addNote(c.text); done("Lokal gespeichert"); } }, "Merken"));
@@ -425,9 +428,14 @@ async function openTalk(m) {
       last = r.n; log.append(h("p", { className: r.mine ? "mine" : "", title: new Date(r.sent).toLocaleString("de") }, r.body)); log.scrollTop = log.scrollHeight;
     }
   }));
+  const rate = m.dialog && !store.data.rated.includes(m.id) && h("div", { className: "row" }, h("span", {}, "Wie ist euer Austausch?"), [["Bereichernd", "good"], ["Teils, teils", "mixed"], ["Nicht gut", "bad"]].map(([t, rating]) =>
+    h("button", { onclick: act(async () => {
+      await anon(key, "POST", `/matches/${m.id}/rating`, { rating }).catch((e) => { if (e.status !== 409) throw e; });
+      store.data.rated.push(m.id); store.save(); rate.replaceWith(h("p", { className: "muted" }, "Danke. Gezählt wird nur anonym."));
+    }) }, t)));
   const d = dialog(`${m.other} · ${m.topic}`, log, h("form", { className: "row", onsubmit: act(async () => {
     await anon(key, "POST", `/matches/${m.id}/messages`, { body: input.value }); input.value = ""; await load(); input.focus();
-  }) }, input, h("button", { className: "primary" }, "Senden")), h("small", { className: "muted" }, "Der Betreiber kann diese Nachrichten technisch lesen. Gib persönliche Daten nur weiter, wenn du es möchtest."),
+  }) }, input, h("button", { className: "primary" }, "Senden")), h("small", { className: "muted" }, "Der Betreiber kann diese Nachrichten technisch lesen. Gib persönliche Daten nur weiter, wenn du es möchtest."), rate || "",
     h("div", { className: "row" }, reportButton((reason) => anon(key, "POST", `/matches/${m.id}/report`, { reason }), "Die Moderation sieht dann den Chatverlauf. ")));
   await load();
   const timer = setInterval(() => load().catch((e) => { if (e.status === 404) { clearInterval(timer); toast("Der Kontakt wurde beendet."); closeDialog(); } }), 3000);
@@ -497,7 +505,7 @@ function viewApps(root) {
     h("div", { className: "list" }, catalog.map((a) => {
       const inst = store.data.apps[a.id], con = connection(a.id), post = a.kind === "post";
       const set = (v) => { v ? (store.data.apps[a.id] = v) : delete store.data.apps[a.id]; store.save(); render(); };
-      return h("div", { className: "item" }, h("strong", {}, a.name), inst && h("span", { className: "badge match" }, con ? `Verbunden als ${con.name}` : "Installiert"), h("p", {}, a.tagline),
+      return h("div", { className: "item", id: `app-${a.id}` }, h("strong", {}, a.name), inst && h("span", { className: "badge match" }, con ? `Verbunden als ${con.name}` : "Installiert"), h("p", {}, a.tagline),
         h("ul", {}, a.permissions.map((p) => h("li", {}, p))),
         post && inst && !a.connectable && h("p", { className: "muted" }, `Direktes Veröffentlichen ist auf diesem Server nicht eingerichtet. Entwürfe kannst du kopieren und bei ${a.name} einfügen.`),
         con && h("p", { className: "muted" }, `Zugang gültig bis ${new Date(con.expires).toLocaleDateString("de")}. Endgültig entziehen kannst du ihn in den Einstellungen von ${a.name}.`),
@@ -506,7 +514,7 @@ function viewApps(root) {
             const state = store.newKey(); sessionStorage.setItem("app-state", state);
             location.href = (await api("POST", `/apps/${a.id}/authorize`, { state })).url;
           }) }, `Mit ${a.name} verbinden`),
-          con && h("button", { onclick: () => set({}) }, "Trennen"), inst && !post && h("button", { className: "primary", onclick: () => go("events") }, "Öffnen"), inst && h("button", { onclick: () => set(null) }, "Entfernen")));
+          con && h("button", { onclick: () => set({}) }, "Trennen"), inst && !post && h("button", { className: "primary", onclick: () => go(`events:${a.id}`) }, "Öffnen"), inst && h("button", { onclick: () => set(null) }, "Entfernen")));
     })));
 }
 /** Rückkehr von der Anmeldung beim Dienst (/apps/<id>/callback). */
@@ -522,17 +530,22 @@ async function finishConnect() {
   catch (e) { toast(e.message); }
 }
 
-// ---------- Begegnung & Kultur ----------
+// ---------- Gemeinschafts-Apps ----------
+const communities = () => catalog.filter((a) => a.kind === "events");
+const appName = (id) => catalog.find((a) => a.id === id)?.name ?? "Begegnung";
 const eventInfo = (e) => [h("h4", {}, e.title), h("p", { className: "muted" }, `${new Date(`${e.day}T${e.time}`).toLocaleString("de", { dateStyle: "full", timeStyle: "short" })} · ${e.place}`),
   h("p", { className: "pre" }, e.body), h("p", {}, "Es lädt ein: ", e.profile_id ? h("button", { className: "link", onclick: act(() => openEntry(e.profile_id)) }, e.org) : e.org,
     e.url && [" · ", h("a", { href: e.url, target: "_blank", rel: "noopener noreferrer" }, "Mehr erfahren")])];
-async function viewEvents(root) {
-  const events = h("div", { className: "list" }), dialogs = h("div", { className: "list" }), form = h("div");
-  root.append(h("h1", {}, "Begegnung & Kultur"), h("p", { className: "muted" }, catalog.find((a) => a.id === "begegnung").tagline),
-    h("h2", {}, "Veranstaltungen"), events, h("h2", {}, "Ins Gespräch kommen"),
-    h("p", { className: "muted" }, "Hier suchen Menschen den Austausch mit anderen Kulturen und Religionen. Alles ist anonym, und gechattet wird erst, wenn beide zustimmen. Was du über dich erzählst, entscheidest du dort."), dialogs, form);
+async function viewEvents(root, id) {
+  const app = catalog.find((a) => a.id === id);
+  const evalBox = h("div"), events = h("div", { className: "list" }), dialogs = h("div", { className: "list" }), form = h("div");
+  root.append(h("div", {}, h("h1", {}, app.name), h("p", { className: "muted" }, app.tagline), app.note && h("p", { className: "notice" }, app.note),
+    h("h2", {}, "Veranstaltungen"), events, h("h2", {}, app.seek.heading),
+    h("p", { className: "muted" }, `${app.seek.intro} Alles ist anonym, und gechattet wird erst, wenn beide zustimmen. Was du über dich erzählst, entscheidest du dort.`), dialogs, form,
+    app.organize && [h("h2", {}, "Tut euch zusammen"), h("div", { className: "item" }, h("p", {}, app.organize), h("button", { className: "primary", onclick: () => go("orgs") }, "Gruppe gründen oder beitreten"))], h("h2", {}, "Wie gut wirkt das?"), evalBox));
   try {
-    const [{ events: rows, mine }, { topics, dialogs: open }] = await Promise.all([api("GET", "/events"), api("GET", "/dialogs")]);
+    const [{ events: rows, mine }, { dialogs: open }, ev] = await Promise.all([api("GET", `/events?app=${id}`), api("GET", `/dialogs?app=${id}`), api("GET", `/evaluation?app=${id}`)]);
+    evalBox.replaceChildren(evaluationInfo(ev, id));
     const own = new Set(mine.map((e) => e.id)), pending = mine.filter((e) => !e.approved);
     const all = [...pending, ...rows];
     events.replaceChildren(...(all.length ? all.map((e) => h("div", { className: "item" }, !e.approved && h("span", { className: "badge" }, "Wartet auf Freigabe"), eventInfo(e),
@@ -549,18 +562,30 @@ async function viewEvents(root) {
     form.replaceChildren(h("form", { className: "card", onsubmit: act(async (e) => {
       const chosen = new FormData(e.target).getAll("topic");
       if (!chosen.length) throw new Error("Bitte mindestens ein Thema wählen.");
-      await anonCreate("/dialogs", { topics: chosen, alias: alias() }, "seek", `Dialog: ${chosen.join(", ")}`); toast("Gesuch veröffentlicht. Du findest es unter „Kontakte“."); render();
-    }) }, h("h4", {}, "Selbst ein Gespräch suchen"), h("p", {}, "Worüber möchtest du dich austauschen?"),
-      h("div", { className: "row" }, topics.map((t) => h("label", { className: "toggle" }, h("input", { type: "checkbox", name: "topic", value: t }), t))),
+      await anonCreate("/dialogs", { app: id, topics: chosen, alias: alias() }, "seek", `${app.name}: ${chosen.join(", ")}`); toast("Gesuch veröffentlicht. Du findest es unter „Kontakte“."); render();
+    }) }, h("h4", {}, "Selbst ein Gesuch aufgeben"), h("p", {}, "Worüber möchtest du dich austauschen?"),
+      h("div", { className: "row" }, app.topics.map((t) => h("label", { className: "toggle" }, h("input", { type: "checkbox", name: "topic", value: t }), t))),
       h("div", { className: "row" }, h("button", { className: "primary" }, "Gesuch aufgeben")), h("small", { className: "muted" }, "Veröffentlicht werden nur die Themen, keine Angaben zu dir.")));
   } catch (e) { toast(e.message); }
 }
+function evaluationInfo(ev, app) {
+  const line = (label, s) => h("li", {}, `${label}: `, s ? `${s.positive} % positiv (${s.n} Antworten in 12 Monaten)` : "noch zu wenige Antworten");
+  const name = (l) => ev.levels.find((x) => x.level === l).label;
+  const level = h("select", { "aria-label": "Zurückhaltung" }, ev.levels.map((l) => h("option", { value: l.level, selected: l.level === ev.level }, l.label)));
+  const locked = h("input", { type: "checkbox", checked: ev.locked });
+  return h("div", { className: "item" },
+    h("p", {}, "Aus freiwilligen Rückmeldungen lernt die App, wie oft sie etwas vorschlagen soll. Mehr ändert sie nicht von selbst: Zweck, Texte und Inhalte legen Menschen fest. Gezählt werden nur Summen, nicht wer geantwortet hat."),
+    h("ul", {}, line("Vorschläge im Chat", ev.suggestions), line("Gespräche", ev.dialogs), h("li", {}, `Vorschläge derzeit: ${name(ev.level)}${ev.locked ? " (von der Moderation festgelegt)" : ""}`)),
+    ev.log.length ? [h("p", {}, "Bisherige Anpassungen"), h("ul", {}, ev.log.map((l) => h("li", {}, `${l.day}: ${name(l.level)}. ${l.reason}`)))] : null,
+    me.moderator && h("div", { className: "row filter" }, level, h("label", { className: "toggle" }, locked, "Festhalten, nicht automatisch anpassen"),
+      h("button", { onclick: act(async () => { await api("POST", "/moderation/level", { app, level: Number(level.value), locked: locked.checked }); render(); }) }, "Übernehmen")));
+}
 function editEvent(o) {
   const today = new Date().toLocaleDateString("sv");
-  dialog(`Veranstaltung: ${o.name}`, h("p", {}, "Die Moderation prüft den Eintrag, bevor er in der App „Begegnung & Kultur“ erscheint."), h("form", { onsubmit: act(async (e) => {
+  dialog(`Veranstaltung: ${o.name}`, h("p", {}, "Die Moderation prüft den Eintrag, bevor er in der App erscheint."), h("form", { onsubmit: act(async (e) => {
     const f = Object.fromEntries(new FormData(e.target)); if (!f.url) delete f.url;
     await api("POST", `/orgs/${o.id}/events`, f); closeDialog(); toast("Eingereicht. Die Moderation prüft den Eintrag.");
-  }) }, field("Titel", h("input", { name: "title", required: true, maxLength: 150 })), field("Datum", h("input", { name: "day", type: "date", min: today, required: true })), field("Uhrzeit", h("input", { name: "time", type: "time", required: true })),
+  }) }, field("Erscheint in", h("select", { name: "app" }, communities().map((a) => h("option", { value: a.id }, a.name)))), field("Titel", h("input", { name: "title", required: true, maxLength: 150 })), field("Datum", h("input", { name: "day", type: "date", min: today, required: true })), field("Uhrzeit", h("input", { name: "time", type: "time", required: true })),
     field("Ort", h("input", { name: "place", required: true, maxLength: 200 }), "Öffentlich sichtbar. Nennt aus Sicherheitsgründen bei Bedarf nur die Stadt und die genaue Adresse erst nach Anmeldung."),
     field("Beschreibung", h("textarea", { name: "body", rows: 5, required: true, maxLength: 3000 })), field("Link zur Anmeldung (optional)", h("input", { name: "url", type: "url", maxLength: 500 })),
     h("div", { className: "row" }, h("button", { className: "primary" }, "Einreichen"))));
@@ -577,7 +602,7 @@ async function viewReports(root) {
   try {
     const [rows, events] = await Promise.all([api("GET", "/moderation/reports"), api("GET", "/moderation/events")]);
     const judge = (e, approve) => act(async () => { if (!approve && !confirm(`„${e.title}“ ablehnen und löschen?`)) return; await api("POST", `/moderation/events/${e.id}`, { approve }); render(); });
-    queue.replaceChildren(...(events.length ? events.map((e) => h("div", { className: "item" }, eventInfo(e), h("div", { className: "row" }, h("button", { className: "primary", onclick: judge(e, true) }, "Freigeben"), h("button", { className: "danger", onclick: judge(e, false) }, "Ablehnen"))))
+    queue.replaceChildren(...(events.length ? events.map((e) => h("div", { className: "item" }, h("span", { className: "badge" }, appName(e.app)), eventInfo(e), h("div", { className: "row" }, h("button", { className: "primary", onclick: judge(e, true) }, "Freigeben"), h("button", { className: "danger", onclick: judge(e, false) }, "Ablehnen"))))
       : [h("p", { className: "muted" }, "Nichts zu prüfen. Achte bei Einträgen darauf, dass die Organisation echt ist; im Zweifel dort nachfragen.")]));
     const act2 = (r, remove) => act(async () => { if (remove && !confirm(`„${r.title}“ endgültig entfernen?`)) return; await api("POST", `/moderation/reports/${r.id}`, { remove }); render(); });
     list.replaceChildren(...(rows.length ? rows.map((r) => h("div", { className: "item" }, h("strong", {}, r.title), h("span", { className: "badge" }, kinds[r.kind]),

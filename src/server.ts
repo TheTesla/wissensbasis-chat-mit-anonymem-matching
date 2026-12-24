@@ -4,7 +4,8 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { ENTRY_COLS, EVENTS, VISIBLE, getEntry, openDb, searchEntries, upcomingEvents, type Entry, type Seek } from "./db.ts";
-import { APPS, AppError, DIALOG_TOPICS, findApp } from "./apps.ts";
+import { APPS, AppError, COMMUNITIES, findApp } from "./apps.ts";
+import { rateDialog, rateSuggestion, report as evaluation, setLevel } from "./evaluation.ts";
 import { anonymize, chat, claudeError } from "./claude.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -24,6 +25,7 @@ const EntryIn = z.object({
   scope: z.enum(["user", "org", "public"]), org_id: z.string().nullish(),
 });
 const Alias = text(40);
+const AppId = z.enum(COMMUNITIES.map((a) => a.id));
 
 export function createApp(dbPath: string) {
   const db = openDb(dbPath);
@@ -86,7 +88,7 @@ export function createApp(dbPath: string) {
     return token;
   };
   app.post("/api/register", async (req, res) => {
-    limit(`reg:${req.ip}`, 20, DAY);
+    limit(`reg:${req.ip}`, Number(process.env.REGISTER_LIMIT || 20), DAY);
     const { name, password } = Credentials.parse(req.body);
     const salt = randomBytes(16).toString("hex");
     const pw = `${salt}:${(await kdf(password, salt, 64)).toString("hex")}`;
@@ -137,12 +139,14 @@ export function createApp(dbPath: string) {
     res.status(201).json({ id });
   });
   anon.post("/dialogs", (req, res) => {
-    const b = z.object({ topics: z.array(z.enum(DIALOG_TOPICS)).min(1).max(DIALOG_TOPICS.length), alias: Alias }).parse(req.body);
+    const b = z.object({ app: AppId, topics: z.array(z.string()).min(1).max(20), alias: Alias }).parse(req.body);
+    const community = COMMUNITIES.find((a) => a.id === b.app)!;
+    if (!b.topics.every((t) => community.topics.includes(t))) throw new HttpError(400, "Bitte nur Themen aus der Auswahl verwenden.");
     redeemTicket(req.body.ticket, "publish");
-    const id = randomUUID(), topics = DIALOG_TOPICS.filter((t) => b.topics.includes(t)).join(", ");
+    const id = randomUUID(), topics = community.topics.filter((t) => b.topics.includes(t)).join(", ");
     db.prepare("INSERT INTO seeks (id, key_hash, alias, title, body) VALUES (?, ?, ?, ?, ?)")
-      .run(id, res.locals.key, b.alias, `Dialog: ${topics}`, "Möchte Menschen mit anderem kulturellen oder religiösen Hintergrund kennenlernen und sich austauschen.");
-    db.prepare("INSERT INTO dialog_seeks VALUES (?)").run(id);
+      .run(id, res.locals.key, b.alias, `${community.name}: ${topics}`, community.seek.body);
+    db.prepare("INSERT INTO dialog_seeks (seek_id, app) VALUES (?, ?)").run(id, b.app);
     res.status(201).json({ id });
   });
   anon.delete("/seeks/:id", (req, res) => {
@@ -153,14 +157,15 @@ export function createApp(dbPath: string) {
 
   type Match = {
     id: string; guest_hash: string; guest_alias: string; seeker_ok: number | null; guest_ok: number | null;
-    key_hash: string; alias: string; topic: string;
+    key_hash: string; alias: string; topic: string; dialog: 0 | 1;
   };
-  const MATCH = `SELECT m.*, s.key_hash, s.alias, s.title AS topic FROM matches m JOIN seeks s ON s.id = m.seek_id`;
+  const MATCH = `SELECT m.*, s.key_hash, s.alias, s.title AS topic,
+    EXISTS (SELECT 1 FROM dialog_seeks d WHERE d.seek_id = s.id) AS dialog FROM matches m JOIN seeks s ON s.id = m.seek_id`;
   const view = (m: Match, key: string) => {
     const seeker = m.key_hash === key;
     const matched = m.seeker_ok === 1 && m.guest_ok === 1;
     return {
-      id: m.id, topic: m.topic, role: seeker ? "seeker" : "guest", matched,
+      id: m.id, topic: m.topic, dialog: Boolean(m.dialog), role: seeker ? "seeker" : "guest", matched,
       mine: seeker ? m.seeker_ok : m.guest_ok,
       // Die Entscheidung der Gegenseite (auch ein Nein) wird nie preisgegeben, der Alias erst beim Match.
       other: matched ? (seeker ? m.guest_alias : m.alias) : null,
@@ -218,6 +223,16 @@ export function createApp(dbPath: string) {
     res.status(201).end();
   });
 
+  anon.post("/matches/:id/rating", (req, res) => {
+    const { rating } = z.object({ rating: z.enum(["good", "mixed", "bad"]) }).parse(req.body);
+    const m = openMatch(req.params.id, res.locals.key);
+    const dialog = db.prepare("SELECT d.app FROM matches m JOIN dialog_seeks d ON d.seek_id = m.seek_id WHERE m.id = ?").get(m.id);
+    if (!dialog) throw new HttpError(400, "Bewerten lassen sich nur Dialog-Kontakte.");
+    if (!db.prepare("INSERT OR IGNORE INTO match_rated VALUES (?, ?)").run(m.id, Number(m.key_hash === res.locals.key)).changes)
+      throw new HttpError(409, "Du hast diesen Austausch schon bewertet.");
+    rateDialog(db, dialog.app as string, rating);
+    res.status(201).end();
+  });
   // Meldet einen Kontakt-Chat. Erst dadurch bekommt die Moderation den Verlauf zu sehen.
   anon.post("/matches/:id/report", (req, res) => {
     const { reason } = Reason.parse(req.body);
@@ -392,14 +407,15 @@ export function createApp(dbPath: string) {
     res.status(204).end();
   });
 
-  // ---------- Begegnung & Kultur ----------
-  app.get("/api/events", (_req, res) => {
-    const mine = db.prepare(`${EVENTS} AND v.org_id IN (SELECT org_id FROM members WHERE user_id = ?) ORDER BY v.day, v.time`).all(res.locals.user);
-    res.json({ events: upcomingEvents(db), mine });
+  // ---------- Gemeinschafts-Apps ----------
+  app.get("/api/events", (req, res) => {
+    const id = AppId.parse(req.query.app);
+    const mine = db.prepare(`${EVENTS} AND v.app = ? AND v.org_id IN (SELECT org_id FROM members WHERE user_id = ?) ORDER BY v.day, v.time`).all(id, res.locals.user);
+    res.json({ events: upcomingEvents(db, [id]), mine });
   });
   app.post("/api/orgs/:id/events", (req, res) => {
     const b = z.object({
-      title: text(150), body: text(3000), day: z.iso.date(), time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/), place: text(200),
+      app: AppId, title: text(150), body: text(3000), day: z.iso.date(), time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/), place: text(200),
       url: z.url({ protocol: /^https?$/ }).max(500).nullish(),
     }).parse(req.body);
     requireMember(res.locals.user, req.params.id);
@@ -408,8 +424,8 @@ export function createApp(dbPath: string) {
       throw new HttpError(400, "Legt zuerst ein öffentliches Organisationsprofil an, damit klar ist, wer einlädt.");
     limit(`event:${req.params.id}`, 20, DAY);
     db.prepare("DELETE FROM events WHERE day < date('now', '-1 day')").run();
-    db.prepare("INSERT INTO events (id, org_id, title, body, day, time, place, url) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(randomUUID(), req.params.id, b.title, b.body, b.day, b.time, b.place, b.url ?? null);
+    db.prepare("INSERT INTO events (id, app, org_id, title, body, day, time, place, url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(randomUUID(), b.app, req.params.id, b.title, b.body, b.day, b.time, b.place, b.url ?? null);
     res.status(201).end();
   });
   app.delete("/api/events/:id", (req, res) => {
@@ -426,16 +442,29 @@ export function createApp(dbPath: string) {
     if (!db.prepare(sql).run(req.params.id).changes) throw new HttpError(404, "Die Veranstaltung gibt es nicht mehr.");
     res.status(204).end();
   });
+  app.get("/api/evaluation", (req, res) => { res.json(evaluation(db, AppId.parse(req.query.app))); });
+  app.post("/api/evaluation/feedback", (req, res) => {
+    const { app, helpful } = z.object({ app: AppId, helpful: z.boolean() }).parse(req.body);
+    // Wenige Stimmen je Konto, damit Einzelne die Automatik nicht steuern. Zähler nur im Speicher.
+    limit(`feedback:${res.locals.user}`, 3, DAY);
+    rateSuggestion(db, app, helpful);
+    res.status(201).end();
+  });
+  app.post("/api/moderation/level", (req, res) => {
+    const b = z.object({ app: AppId, level: z.int().min(1).max(3), locked: z.boolean() }).parse(req.body);
+    setLevel(db, b.app, b.level, b.locked);
+    res.json(evaluation(db, b.app));
+  });
   // Offene Dialog-Gesuche mit je einem Ticket, um anonym Interesse zu melden.
-  app.get("/api/dialogs", (_req, res) => {
-    const rows = db.prepare("SELECT s.id, s.title FROM seeks s JOIN dialog_seeks d ON d.seek_id = s.id ORDER BY random() LIMIT 30").all();
-    res.json({ topics: DIALOG_TOPICS, dialogs: rows.map((s) => ({ ...s, ticket: issueTicket(`contact:${s.id}`) })) });
+  app.get("/api/dialogs", (req, res) => {
+    const rows = db.prepare("SELECT s.id, s.title FROM seeks s JOIN dialog_seeks d ON d.seek_id = s.id WHERE d.app = ? ORDER BY random() LIMIT 30").all(AppId.parse(req.query.app));
+    res.json({ dialogs: rows.map((s) => ({ ...s, ticket: issueTicket(`contact:${s.id}`) })) });
   });
 
   // ---------- Apps ----------
   app.get("/api/apps", (_req, res) => {
     res.json(APPS.map((app) => {
-      if (app.kind !== "post") return app;
+      if (app.kind !== "post") { const { prompt: _p, ...a } = app; return a; }
       const { connector, ...a } = app;
       return { ...a, post: { label: a.post.label, maxLength: a.post.maxLength }, connectable: connector.configured() };
     }));

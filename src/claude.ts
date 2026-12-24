@@ -3,7 +3,8 @@ import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { z } from "zod";
 import type { DatabaseSync } from "node:sqlite";
 import { getEntry, searchEntries, searchSeeks, upcomingEvents, type Entry } from "./db.ts";
-import type { App, PostApp } from "./apps.ts";
+import type { App, EventsApp, PostApp } from "./apps.ts";
+import { LEVELS, state } from "./evaluation.ts";
 import { research } from "./research.ts";
 
 const MODEL = process.env.CLAUDE_MODEL || "claude-opus-5-6";
@@ -18,7 +19,7 @@ export type ChatInput = {
 };
 export type Emit = (event: string, data: unknown) => void;
 type Ctx = { db: DatabaseSync; userId: string; emit: Emit; contactTicket: (seekId: string) => string;
-  spendResearch: () => void; signal: AbortSignal; found: Set<string>; searched: boolean; dialog: boolean };
+  spendResearch: () => void; signal: AbortSignal; found: Set<string>; searched: boolean; communities: EventsApp[] };
 
 const SYSTEM = `Du bist der Assistent von "Wissensnetz", einem Chat mit angeschlossenem Wiki. Antworte in der Sprache des Nutzers, klar und ohne Umschweife.
 
@@ -41,9 +42,11 @@ const SYSTEM_NOTES = `
 
 Abschnitte der Form <app-notiz>…</app-notiz> in deinen früheren Antworten hat die Oberfläche ergänzt. Schreibe sie nie selbst.`;
 
-const SYSTEM_EVENTS = `
+const systemEvents = (apps: EventsApp[], db: DatabaseSync) => `
 
-Begegnung: Der Nutzer hat die App "Begegnung & Kultur" installiert. Sie bringt Menschen verschiedener Kulturen und Religionen zusammen, um Vorurteile abzubauen. Geht es im Gespräch um Musik, Essen, Geschichte, Feste, Religion, Kultur, Reisen oder Freizeit, sieh mit list_events nach. Passt eine Veranstaltung zu seinem Interesse, beantworte zuerst sein Anliegen und rufe dann suggest_event auf: höchstens eine je Gespräch und Thema, nicht bei belastenden persönlichen Themen und nicht als Belehrung. Erschließe, erfrage und erwähne nie, welcher Religion oder Herkunft der Nutzer oder andere sein könnten, und wähle nicht danach aus. Fragt er nach dem Zweck der Vorschläge, nenne ihn offen.`;
+Gemeinschaft: Der Nutzer hat diese Apps selbst installiert:
+${apps.map((a) => `- ${a.name}: ${a.prompt} ${LEVELS[state(db, a.id).level].prompt}`).join("\n")}
+Bei passendem Anlass sieh mit list_events nach. Passt eine Veranstaltung, beantworte zuerst das Anliegen und rufe dann suggest_event auf: höchstens eine je Gespräch und Thema, nicht als Belehrung und nicht als Ersatz für Zuwendung, wenn es dem Nutzer schlecht geht. Erschließe, erfrage und erwähne nie von dir aus, welche Religion, Herkunft, sexuelle Orientierung oder Geschlechtsidentität der Nutzer oder andere haben könnten, und wähle nicht danach aus. Schlage nichts davon als Profilnotiz, Wiki-Eintrag, Beitrag oder Rechercheauftrag vor. Fragt er nach dem Zweck der Vorschläge, nenne ihn offen.`;
 
 const systemApps = (apps: PostApp[]) => `
 
@@ -58,6 +61,7 @@ Kontakte: Der Nutzer hat Kontaktvorschläge eingeschaltet. Spricht er ein konkre
 const def = <S extends z.ZodType>(description: string, schema: S, run: (i: z.infer<S>, c: Ctx) => string | Promise<string>) =>
   ({ description, schema, run: run as (i: unknown, c: Ctx) => string | Promise<string> });
 
+const ids = (c: Ctx) => c.communities.map((a) => a.id);
 const origin = (e: Entry) => e.profile_of ? { organization_profile: "ungeprüfte Selbstauskunft" } : e.checked ? { research: e.fresh ? "aktuell" : "zu prüfen", checked: e.checked } : {};
 
 const wikiTools = {
@@ -117,7 +121,7 @@ const contactTools = {
   find_contact_seekers: def("Sucht anonyme Gesuche von Personen, die Kontakte zu einem Thema suchen.",
     z.object({ keywords: z.string().describe("Thema mit Synonymen und verwandten Begriffen") }),
     ({ keywords }, c) => {
-      const rows = searchSeeks(c.db, keywords, c.dialog);
+      const rows = searchSeeks(c.db, keywords, ids(c));
       rows.forEach((r) => c.found.add(r.id));
       return rows.length ? JSON.stringify(rows.map((r) => ({ id: r.id, topic: r.title, description: r.body }))) : "Keine Gesuche.";
     }),
@@ -138,15 +142,15 @@ const eventTools = {
   list_events: def("Listet kommende, von der Moderation freigegebene Veranstaltungen.",
     z.object({}),
     (_i, c) => {
-      const rows = upcomingEvents(c.db, 60);
+      const rows = upcomingEvents(c.db, ids(c), 60);
       return rows.length ? JSON.stringify(rows.map((e) => ({ id: e.id, title: e.title, organizer: e.org, day: e.day, place: e.place, description: e.body.slice(0, 400) }))) : "Keine Veranstaltungen.";
     }),
   suggest_event: def("Zeigt dem Nutzer eine Veranstaltung aus list_events als Karte an.",
     z.object({ event_id: z.string() }),
     ({ event_id }, c) => {
-      const e = upcomingEvents(c.db).find((x) => x.id === event_id);
+      const e = upcomingEvents(c.db, ids(c)).find((x) => x.id === event_id);
       if (!e) throw new Error("Unbekannte Veranstaltung.");
-      c.emit("proposal", { kind: "event", event_id: e.id, title: e.title, org: e.org, profile_id: e.profile_id, day: e.day, time: e.time, place: e.place, url: e.url, body: e.body });
+      c.emit("proposal", { kind: "event", app: e.app, event_id: e.id, title: e.title, org: e.org, profile_id: e.profile_id, day: e.day, time: e.time, place: e.place, url: e.url, body: e.body });
       return "An die Oberfläche übergeben. Sie zeigt die Karte, falls der Nutzer sie noch nicht kennt.";
     }),
 };
@@ -173,13 +177,13 @@ const appTools = (apps: PostApp[]) => {
 let client: Anthropic | undefined;
 const api = () => (client ??= new Anthropic());
 
-export async function chat(input: ChatInput, base: Omit<Ctx, "found" | "searched" | "dialog">) {
-  const ctx: Ctx = { ...base, found: new Set(), searched: false, dialog: input.apps.some((a) => a.kind === "events") };
+export async function chat(input: ChatInput, base: Omit<Ctx, "found" | "searched" | "communities">) {
+  const ctx: Ctx = { ...base, found: new Set(), searched: false, communities: input.apps.filter((a) => a.kind === "events") };
   const posts = input.apps.filter((a) => a.kind === "post");
   const tools: Record<string, ReturnType<typeof def>> =
-    { ...wikiTools, ...(input.research && researchTools), ...(input.contacts && contactTools), ...(ctx.dialog && eventTools), ...(posts.length && appTools(posts)) };
+    { ...wikiTools, ...(input.research && researchTools), ...(input.contacts && contactTools), ...(ctx.communities.length && eventTools), ...(posts.length && appTools(posts)) };
   const messages: Anthropic.Beta.BetaMessageParam[] = [...input.messages];
-  const system = SYSTEM + (input.research ? SYSTEM_RESEARCH : "") + (input.contacts ? SYSTEM_CONTACTS : "") + (ctx.dialog ? SYSTEM_EVENTS : "") + (posts.length ? systemApps(posts) : "") + (input.apps.length ? SYSTEM_NOTES : "") + (input.profile.length
+  const system = SYSTEM + (input.research ? SYSTEM_RESEARCH : "") + (input.contacts ? SYSTEM_CONTACTS : "") + (ctx.communities.length ? systemEvents(ctx.communities, ctx.db) : "") + (posts.length ? systemApps(posts) : "") + (input.apps.length ? SYSTEM_NOTES : "") + (input.profile.length
     ? `\n\nProfilnotizen, die der Nutzer für diesen Chat freigegeben hat:\n${input.profile.map((p) => `- ${p}`).join("\n")}` : "");
 
   for (let step = 0; step < MAX_STEPS; step++) {

@@ -1,6 +1,6 @@
 // Alles in dieser Datei bleibt im Browser: Profil, Chatverläufe und der Schlüsselbund.
 // Der Schlüsselbund ist der EINZIGE Ort, an dem steht, welche anonymen Schlüssel zusammengehören.
-const empty = () => ({ profile: [], convs: [], keyring: [], seenSeeks: [], opened: [], hiddenTips: [], seenEvents: [], apps: {}, settings: { profile: false, contacts: false, research: true, alias: "" } });
+const empty = () => ({ profile: [], convs: [], keyring: [], seenSeeks: [], opened: [], hiddenTips: [], seenEvents: [], rated: [], apps: {}, settings: { profile: false, contacts: false, research: true, alias: "" } });
 let slot = null;
 export let data = empty();
 

@@ -18,7 +18,19 @@ export type PostApp = Base & {
   openUrl: string;
   connector: Connector;
 };
-export type EventsApp = Base & { kind: "events" };
+/** Gemeinschafts-App mit Veranstaltungen und Dialog-Gesuchen. */
+export type EventsApp = Base & {
+  kind: "events";
+  /** Kurzer, unverfänglicher Name fürs Menü: Er ist auch für andere am Bildschirm sichtbar. */
+  nav: string;
+  /** Feste Auswahl statt Freitext, damit niemand Religion, Herkunft oder Identität ungewollt preisgibt. */
+  topics: string[];
+  seek: { heading: string; intro: string; body: string };
+  note?: string;
+  /** Ermutigung, selbst eine Gruppe zu gründen. */
+  organize?: string;
+  prompt: string;
+};
 export type App = PostApp | EventsApp;
 
 /** Fehler, dessen Text der Nutzer sehen darf. */
@@ -85,11 +97,28 @@ export const APPS: App[] = [{
   openUrl: "https://www.linkedin.com/feed/", connector: linkedin,
 }, {
   // Der Zweck steht bewusst offen in der Beschreibung: Niemand soll unbemerkt beeinflusst werden.
-  kind: "events", id: "begegnung", name: "Begegnung & Kultur",
-  tagline: "Bringt Menschen verschiedener Kulturen und Religionen zusammen, um Vorurteile abzubauen, auch Antisemitismus. Mit Veranstaltungen und freiwilligen Gesprächen.",
-  permissions: ["Claude darf im Chat passende Veranstaltungen vorschlagen", "Du kannst Gesprächspartner suchen und finden", "Herkunft und Religion werden weder abgefragt noch vermutet"],
+  kind: "events", id: "begegnung", name: "Begegnung & Vielfalt", nav: "Begegnung",
+  tagline: "Bringt Menschen zusammen, die sich sonst selten begegnen, um Vorurteile abzubauen: gegen Antisemitismus, Rassismus und Queerfeindlichkeit. Mit Veranstaltungen und freiwilligen Gesprächen.",
+  permissions: ["Claude darf im Chat passende Veranstaltungen vorschlagen", "Du kannst Gesprächspartner suchen und finden", "Religion, Herkunft, sexuelle Orientierung und Geschlechtsidentität werden weder abgefragt noch vermutet"],
+  topics: ["Musik", "Essen und Trinken", "Feste und Bräuche", "Geschichte", "Glaube und Weltanschauung", "Sprachen", "Migration und Ankommen", "Queeres Leben", "Alltag und Familie"],
+  seek: {
+    heading: "Ins Gespräch kommen", body: "Möchte Menschen mit anderem Hintergrund kennenlernen und sich austauschen.",
+    intro: "Hier suchen Menschen den Austausch über Unterschiede hinweg.",
+  },
+  prompt: "Sie bringt Menschen unterschiedlicher Kultur, Religion, Herkunft und Lebensweise zusammen, um Vorurteile abzubauen. Anlässe sind Gespräche über Musik, Essen, Geschichte, Feste, Religion, Kultur, Reisen oder Freizeit.",
+}, {
+  kind: "events", id: "queer", name: "Queer verbunden", nav: "Verbunden",
+  tagline: "Für LGBTQIA+ Personen: Leute kennenlernen, Treffen finden und sich zusammentun. Freundinnen und Freunde der Community sind willkommen.",
+  permissions: ["Claude darf im Chat passende Treffen und Kontakte vorschlagen", "Du kannst anonym Anschluss suchen und finden", "Dass du die App nutzt, wird beim Chatten an Server und Claude API übertragen, auf unserem Server aber nicht gespeichert", "Sexuelle Orientierung und Geschlechtsidentität werden weder abgefragt noch vermutet"],
+  topics: ["Freundschaften", "Coming-out", "Trans und nichtbinär", "Regenbogenfamilie", "Kultur und CSD", "Sport und Freizeit", "Engagement und Ehrenamt", "Gruppe gründen"],
+  seek: {
+    heading: "Leute finden", body: "Sucht Anschluss und Austausch in der queeren Community.",
+    intro: "Hier suchen Menschen Anschluss in der Community.",
+  },
+  note: "Ab 18 Jahren. Wem du was über dich erzählst, entscheidest du. Trefft euch beim ersten Mal an einem öffentlichen Ort und gebt Namen, Adresse und Arbeitgeber nicht vorschnell weiter. An einem gemeinsam genutzten Gerät können andere sehen, dass diese App installiert ist.",
+  organize: "Gemeinsam seid ihr sichtbarer: Gründet eine Gruppe, ladet andere mit einem Code ein, sammelt Wissen im gemeinsamen Wiki und tragt Treffen ein. Die Mitgliedschaft ist an eurem Konto gespeichert, ein Benutzername ohne Klarnamen ist deshalb sinnvoll.",
+  prompt: "Sie hilft LGBTQIA+ Personen, sich zu vernetzen und zu organisieren. Sucht der Nutzer Anschluss, möchte er etwas bewegen oder spricht er selbst queere Themen an, ermutige ihn freundlich: zu einer Veranstaltung, einem anonymen Gesuch in der App oder dazu, unter „Organisationen“ eine eigene Gruppe zu gründen. Auch Verbündete nutzen die App, schließe also nie aus ihr auf den Nutzer. Dränge nie zu einem Coming-out oder dazu, sich jemandem zu zeigen; ob das sicher ist, kann nur er beurteilen.",
 }];
+export const COMMUNITIES = APPS.filter((a) => a.kind === "events");
 
-/** Themen für Dialog-Gesuche. Feste Auswahl statt Freitext, damit niemand Religion oder Herkunft öffentlich preisgibt. */
-export const DIALOG_TOPICS = ["Musik", "Essen und Trinken", "Feste und Bräuche", "Geschichte", "Glaube und Weltanschauung", "Sprachen", "Alltag und Familie"] as const;
 export const findApp = (id: string) => APPS.find((a) => a.id === id);

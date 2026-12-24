@@ -116,7 +116,7 @@ CREATE TRIGGER IF NOT EXISTS seeks_ai AFTER INSERT ON seeks BEGIN
 CREATE TRIGGER IF NOT EXISTS seeks_ad AFTER DELETE ON seeks BEGIN
   DELETE FROM seeks_fts WHERE rowid = old.n; END;
 
--- Kennzeichnet Gesuche aus der App "Begegnung & Kultur".
+-- Kennzeichnet Gesuche aus Gemeinschafts-Apps.
 CREATE TABLE IF NOT EXISTS dialog_seeks (seek_id TEXT PRIMARY KEY REFERENCES seeks(id) ON DELETE CASCADE);
 
 CREATE TABLE IF NOT EXISTS matches (
@@ -138,6 +138,12 @@ CREATE TABLE IF NOT EXISTS messages (
   sent INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS messages_match ON messages(match_id, n);
+-- Auswertung: nur Summen je Monat, ohne Bezug zu Konto, Schluessel oder Veranstaltung.
+CREATE TABLE IF NOT EXISTS metrics (month TEXT NOT NULL, app TEXT NOT NULL, metric TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (month, app, metric));
+CREATE TABLE IF NOT EXISTS app_state (app TEXT PRIMARY KEY, level INTEGER NOT NULL, locked INTEGER NOT NULL, yes INTEGER NOT NULL, n INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS adjustments (n INTEGER PRIMARY KEY, app TEXT NOT NULL, day TEXT NOT NULL, level INTEGER NOT NULL, reason TEXT NOT NULL);
+-- Merkt nur, DASS eine Seite bewertet hat, nicht wie. Verschwindet mit dem Kontakt.
+CREATE TABLE IF NOT EXISTS match_rated (match_id TEXT NOT NULL REFERENCES matches(id) ON DELETE CASCADE, seeker INTEGER NOT NULL, PRIMARY KEY (match_id, seeker));
 CREATE TABLE IF NOT EXISTS used_tickets (nonce TEXT PRIMARY KEY, expires INTEGER NOT NULL);
 `;
 
@@ -155,6 +161,10 @@ export function openDb(path: string) {
   if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
   db.exec(SCHEMA);
+  // Aeltere Datenbanken kannten nur die erste Gemeinschafts-App.
+  for (const t of ["events", "dialog_seeks"])
+    if (!db.prepare(`SELECT 1 FROM pragma_table_info('${t}') WHERE name = 'app'`).get())
+      db.exec(`ALTER TABLE ${t} ADD COLUMN app TEXT NOT NULL DEFAULT 'begegnung'`);
   return db;
 }
 
@@ -198,19 +208,19 @@ function search<T>(db: DatabaseSync, table: "entries" | "seeks", cols: string, t
 
 export const searchEntries = (db: DatabaseSync, userId: string, q: string, limit = 50) =>
   search<Entry>(db, "entries", ENTRY_COLS, q, VISIBLE, [userId, userId], limit);
-/** Dialog-Gesuche sieht nur, wer die App selbst installiert hat. */
-export const searchSeeks = (db: DatabaseSync, q: string, dialog: boolean, limit = 8) =>
+/** Dialog-Gesuche sieht nur, wer die jeweilige App (apps) selbst installiert hat. */
+export const searchSeeks = (db: DatabaseSync, q: string, apps: string[], limit = 8) =>
   search<Seek>(db, "seeks", "e.id, e.key_hash, e.alias, e.title, e.body", q,
-    dialog ? "1" : "e.id NOT IN (SELECT seek_id FROM dialog_seeks)", [], limit);
+    `e.id NOT IN (SELECT seek_id FROM dialog_seeks WHERE app NOT IN (${apps.map(() => "?").join(",")}))`, apps, limit);
 
 export type Event = {
-  id: string; org_id: string; org: string; profile_id: string | null; title: string; body: string;
+  id: string; app: string; org_id: string; org: string; profile_id: string | null; title: string; body: string;
   day: string; time: string; place: string; url: string | null; approved: 0 | 1;
 };
 export const EVENTS = `SELECT v.*, o.name AS org, (SELECT entry_id FROM org_profiles p WHERE p.org_id = v.org_id) AS profile_id
   FROM events v JOIN orgs o ON o.id = v.org_id WHERE v.day >= date('now')`;
-export const upcomingEvents = (db: DatabaseSync, limit = 200) =>
-  db.prepare(`${EVENTS} AND v.approved = 1 ORDER BY v.day, v.time LIMIT ?`).all(limit) as Event[];
+export const upcomingEvents = (db: DatabaseSync, apps: string[], limit = 200) =>
+  db.prepare(`${EVENTS} AND v.approved = 1 AND v.app IN (${apps.map(() => "?").join(",")}) ORDER BY v.day, v.time LIMIT ?`).all(...apps, limit) as Event[];
 export const getEntry = (db: DatabaseSync, userId: string, id: string) =>
   db.prepare(`SELECT ${ENTRY_COLS} FROM entries e WHERE e.id = ? AND ${VISIBLE}`)
     .get(id, userId, userId) as Entry | undefined;
