@@ -6,6 +6,7 @@ import { z } from "zod";
 import { ENTRY_COLS, EVENTS, VISIBLE, getEntry, openDb, searchEntries, upcomingEvents, type Entry, type Seek } from "./db.ts";
 import { APPS, AppError, COMMUNITIES, findApp } from "./apps.ts";
 import { rateDialog, rateSuggestion, report as evaluation, setLevel } from "./evaluation.ts";
+import { TAKER_GROUPS, addListing, purgeListings, recommendTakers } from "./reuse.ts";
 import { anonymize, chat, claudeError } from "./claude.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -25,6 +26,8 @@ const EntryIn = z.object({
   scope: z.enum(["user", "org", "public"]), org_id: z.string().nullish(),
 });
 const Alias = text(40);
+const Region = z.string().regex(/^\d{2}$/);
+const Surplus = z.object({ region: Region, day: z.iso.date(), portions: z.int().min(1).max(10_000), cooling: z.boolean() });
 const AppId = z.enum(COMMUNITIES.map((a) => a.id));
 
 export function createApp(dbPath: string) {
@@ -149,6 +152,14 @@ export function createApp(dbPath: string) {
     db.prepare("INSERT INTO dialog_seeks (seek_id, app) VALUES (?, ?)").run(id, b.app);
     res.status(201).json({ id });
   });
+  anon.post("/listings", (req, res) => {
+    const b = z.object({ kind: z.enum(["offer", "want"]), title: text(100), keywords: z.string().max(200), region: Region, until: z.iso.date(), alias: Alias, urgent: z.boolean().default(false) }).parse(req.body);
+    if (b.until < today()) throw new HttpError(400, "Das Datum liegt in der Vergangenheit.");
+    redeemTicket(req.body.ticket, "publish");
+    // Höchstens 90 Tage, damit nichts Vergessenes liegen bleibt.
+    const max = new Date(Date.now() + 90 * DAY).toISOString().slice(0, 10);
+    res.status(201).json({ id: addListing(db, res.locals.key, { ...b, until: b.until < max ? b.until : max }) });
+  });
   anon.delete("/seeks/:id", (req, res) => {
     if (!db.prepare("DELETE FROM seeks WHERE id = ? AND key_hash = ?").run(req.params.id, res.locals.key).changes)
       throw new HttpError(404, "Nicht gefunden.");
@@ -157,15 +168,20 @@ export function createApp(dbPath: string) {
 
   type Match = {
     id: string; guest_hash: string; guest_alias: string; seeker_ok: number | null; guest_ok: number | null;
-    key_hash: string; alias: string; topic: string; dialog: 0 | 1;
+    key_hash: string; alias: string; topic: string; dialog: 0 | 1; listing: "offer" | "want" | null; counterpart: string | null;
   };
   const MATCH = `SELECT m.*, s.key_hash, s.alias, s.title AS topic,
-    EXISTS (SELECT 1 FROM dialog_seeks d WHERE d.seek_id = s.id) AS dialog FROM matches m JOIN seeks s ON s.id = m.seek_id`;
+    EXISTS (SELECT 1 FROM dialog_seeks d WHERE d.seek_id = s.id) AS dialog,
+    (SELECT l.kind FROM listings l WHERE l.seek_id = s.id) AS listing,
+    (SELECT g.title FROM seeks g JOIN listings l ON l.seek_id = g.id WHERE g.key_hash = m.guest_hash) AS counterpart FROM matches m JOIN seeks s ON s.id = m.seek_id`;
   const view = (m: Match, key: string) => {
     const seeker = m.key_hash === key;
     const matched = m.seeker_ok === 1 && m.guest_ok === 1;
     return {
-      id: m.id, topic: m.topic, dialog: Boolean(m.dialog), role: seeker ? "seeker" : "guest", matched,
+      id: m.id, topic: seeker && m.counterpart ? m.counterpart : m.topic,
+      // Aus Sicht des Betrachters: Bietet die andere Seite etwas an oder sucht sie es?
+      listing: m.listing && ((m.listing === "offer") !== seeker ? "offer" : "want"),
+      dialog: Boolean(m.dialog), role: seeker ? "seeker" : "guest", matched,
       mine: seeker ? m.seeker_ok : m.guest_ok,
       // Die Entscheidung der Gegenseite (auch ein Nein) wird nie preisgegeben, der Alias erst beim Match.
       other: matched ? (seeker ? m.guest_alias : m.alias) : null,
@@ -187,6 +203,7 @@ export function createApp(dbPath: string) {
     res.status(201).json({ id });
   });
   anon.get("/matches", (_req, res) => {
+    purgeListings(db);
     const k = res.locals.key;
     const rows = db.prepare(`${MATCH} WHERE s.key_hash = ? OR m.guest_hash = ?`).all(k, k) as Match[];
     res.json(rows.map((m) => view(m, k)));
@@ -461,6 +478,41 @@ export function createApp(dbPath: string) {
     res.json({ dialogs: rows.map((s) => ({ ...s, ticket: issueTicket(`contact:${s.id}`) })) });
   });
 
+  // ---------- Weitergeben ----------
+  app.get("/api/orgs/:id/food", (req, res) => {
+    requireMember(res.locals.user, req.params.id);
+    res.json({ groups: TAKER_GROUPS, taker: db.prepare("SELECT * FROM food_takers WHERE org_id = ?").get(req.params.id) ?? null });
+  });
+  app.put("/api/orgs/:id/food", (req, res) => {
+    const b = z.object({
+      region: Region, grp: z.int().min(0).max(TAKER_GROUPS.length - 1), days: z.string().regex(/^[0-6]{1,7}$/), cooling: z.boolean(),
+      portions: z.int().min(1).max(10_000), contact: text(200), note: z.string().trim().max(500),
+    }).parse(req.body);
+    requireMember(res.locals.user, req.params.id);
+    if (!db.prepare("SELECT 1 FROM org_profiles WHERE org_id = ?").get(req.params.id))
+      throw new HttpError(400, "Legt zuerst ein öffentliches Organisationsprofil an, damit klar ist, wer das Essen annimmt.");
+    // Jede Änderung wird neu geprüft, sonst ließe sich nach der Freigabe der Kontakt austauschen.
+    db.prepare("INSERT OR REPLACE INTO food_takers VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)")
+      .run(req.params.id, b.region, b.grp, b.days, Number(b.cooling), b.portions, b.contact, b.note);
+    res.status(204).end();
+  });
+  app.delete("/api/orgs/:id/food", (req, res) => {
+    requireMember(res.locals.user, req.params.id);
+    db.prepare("DELETE FROM food_takers WHERE org_id = ?").run(req.params.id);
+    res.status(204).end();
+  });
+  app.post("/api/food/recommend", (req, res) => { res.json(recommendTakers(db, Surplus.parse(req.body))); });
+  app.get("/api/moderation/food", (_req, res) => {
+    res.json(db.prepare("SELECT t.*, o.name AS org, (SELECT entry_id FROM org_profiles p WHERE p.org_id = o.id) AS profile_id FROM food_takers t JOIN orgs o ON o.id = t.org_id WHERE t.approved = 0").all()
+      .map((t) => ({ ...t, group: TAKER_GROUPS[Number(t.grp)] })));
+  });
+  app.post("/api/moderation/food/:org", (req, res) => {
+    const { approve } = z.object({ approve: z.boolean() }).parse(req.body);
+    const sql = approve ? "UPDATE food_takers SET approved = 1 WHERE org_id = ?" : "DELETE FROM food_takers WHERE org_id = ?";
+    if (!db.prepare(sql).run(req.params.org).changes) throw new HttpError(404, "Der Eintrag ist nicht mehr vorhanden.");
+    res.status(204).end();
+  });
+
   // ---------- Apps ----------
   app.get("/api/apps", (_req, res) => {
     res.json(APPS.map((app) => {
@@ -511,6 +563,11 @@ export function createApp(dbPath: string) {
       contacts: z.boolean().default(false),
       research: z.boolean().default(false),
       apps: z.array(z.string()).max(50).default([]).transform((ids) => APPS.filter((a) => ids.includes(a.id))),
+      inventory: z.object({
+        region: Region.nullable(),
+        items: z.array(z.object({ id: z.string().max(40), name: z.string().max(100), status: z.enum(["behalten", "abzugeben", "gesucht"]) })).max(500),
+        plans: z.array(z.object({ id: z.string().max(40), title: z.string().max(100), day: z.iso.date() })).max(50),
+      }).default({ region: null, items: [], plans: [] }),
     }).parse(req.body);
     spend(res.locals.user);
     res.set({ "Content-Type": "text/event-stream", "X-Accel-Buffering": "no" });

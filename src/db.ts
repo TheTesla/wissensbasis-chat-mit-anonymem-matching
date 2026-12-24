@@ -119,6 +119,28 @@ CREATE TRIGGER IF NOT EXISTS seeks_ad AFTER DELETE ON seeks BEGIN
 -- Kennzeichnet Gesuche aus Gemeinschafts-Apps.
 CREATE TABLE IF NOT EXISTS dialog_seeks (seek_id TEXT PRIMARY KEY REFERENCES seeks(id) ON DELETE CASCADE);
 
+-- Angebote und Gesuche der App "Weitergeben"; region = erste zwei Ziffern der Postleitzahl.
+CREATE TABLE IF NOT EXISTS listings (
+  seek_id TEXT PRIMARY KEY REFERENCES seeks(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('offer','want')),
+  region TEXT NOT NULL,
+  until TEXT NOT NULL,
+  -- Freiwillige Selbstauskunft "bin gerade darauf angewiesen": wirkt nur auf die Reihenfolge, wird niemandem angezeigt.
+  urgent INTEGER NOT NULL DEFAULT 0
+);
+-- Organisationen, die uebriges Essen annehmen; sichtbar erst nach Freigabe.
+CREATE TABLE IF NOT EXISTS food_takers (
+  org_id TEXT PRIMARY KEY REFERENCES orgs(id) ON DELETE CASCADE,
+  region TEXT NOT NULL,
+  grp INTEGER NOT NULL,
+  days TEXT NOT NULL,
+  cooling INTEGER NOT NULL,
+  portions INTEGER NOT NULL,
+  contact TEXT NOT NULL,
+  note TEXT NOT NULL,
+  approved INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS matches (
   id TEXT PRIMARY KEY,
   seek_id TEXT NOT NULL REFERENCES seeks(id) ON DELETE CASCADE,
@@ -161,6 +183,9 @@ export function openDb(path: string) {
   if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
   db.exec(SCHEMA);
+  // Beim Abgleich ist ein Eintrag oft selbst der Gast eines Treffers. Der muss mit ihm verschwinden, egal wer ihn löscht.
+  db.exec(`CREATE TRIGGER IF NOT EXISTS seeks_guest_del AFTER DELETE ON seeks BEGIN
+    DELETE FROM matches WHERE guest_hash = old.key_hash; END`);
   // Aeltere Datenbanken kannten nur die erste Gemeinschafts-App.
   for (const t of ["events", "dialog_seeks"])
     if (!db.prepare(`SELECT 1 FROM pragma_table_info('${t}') WHERE name = 'app'`).get())
@@ -179,20 +204,23 @@ export const ENTRY_COLS = `e.id, e.scope, e.owner_id, e.key_hash, e.org_id, e.ti
   (SELECT date(checked, '+' || valid_days || ' days') > date('now') FROM research r WHERE r.entry_id = e.id) AS fresh,
   (SELECT o.name FROM org_profiles p JOIN orgs o ON o.id = p.org_id WHERE p.entry_id = e.id) AS profile_of`;
 
+const termsOf = (text: string) => [...new Set(text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])].slice(0, 20);
+/** FTS-Anfrage, die jeden Begriff ab drei Zeichen als Alternative sucht. */
+export const matchQuery = (text: string) => termsOf(text).filter((t) => t.length >= 3).map((t) => `"${t}"`).join(" OR ");
+
 /**
  * Teilwortsuche (Trigramme), damit "Imker" auch "Hobbyimkerei" findet.
  * Begriffe unter drei Zeichen (KI, 3D) kann der Trigramm-Index nicht; sie laufen als Ganzwortsuche.
  */
 function search<T>(db: DatabaseSync, table: "entries" | "seeks", cols: string, text: string,
   where: string, params: string[], limit: number): T[] {
-  const terms = [...new Set(text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])].slice(0, 20);
-  const long = terms.filter((t) => t.length >= 3);
+  const terms = termsOf(text), query = matchQuery(text);
   const out: T[] = [];
-  if (long.length) {
+  if (query) {
     out.push(...db.prepare(
       `SELECT ${cols} FROM ${table}_fts f JOIN ${table} e ON e.n = f.rowid
        WHERE ${table}_fts MATCH ? AND ${where} ORDER BY f.rank LIMIT ?`,
-    ).all(long.map((t) => `"${t}"`).join(" OR "), ...params, limit) as T[]);
+    ).all(query, ...params, limit) as T[]);
   }
   for (const t of terms.filter((t) => t.length < 3)) {
     if (out.length >= limit) break;
@@ -211,7 +239,8 @@ export const searchEntries = (db: DatabaseSync, userId: string, q: string, limit
 /** Dialog-Gesuche sieht nur, wer die jeweilige App (apps) selbst installiert hat. */
 export const searchSeeks = (db: DatabaseSync, q: string, apps: string[], limit = 8) =>
   search<Seek>(db, "seeks", "e.id, e.key_hash, e.alias, e.title, e.body", q,
-    `e.id NOT IN (SELECT seek_id FROM dialog_seeks WHERE app NOT IN (${apps.map(() => "?").join(",")}))`, apps, limit);
+    `e.id NOT IN (SELECT seek_id FROM dialog_seeks WHERE app NOT IN (${apps.map(() => "?").join(",")}))
+      AND e.id NOT IN (SELECT seek_id FROM listings)`, apps, limit);
 
 export type Event = {
   id: string; app: string; org_id: string; org: string; profile_id: string | null; title: string; body: string;

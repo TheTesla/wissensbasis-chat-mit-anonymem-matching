@@ -100,7 +100,7 @@ test("Kontakt: Thema angesprochen, beide zustimmen, Match, Unterhaltung", async 
 
   const m = await anon(gk, "POST", "/matches", { seek_id: hit.seek_id, ticket: hit.ticket, alias: "Wabe" });
   const list = async (k: string) => (await anon(k, "GET", "/matches")).body[0];
-  assert.deepEqual(await list(sk), { id: m.body.id, topic: "Hobbyimkerei", dialog: false, role: "seeker", matched: false, mine: null, other: null });
+  assert.deepEqual(await list(sk), { id: m.body.id, topic: "Hobbyimkerei", listing: null, dialog: false, role: "seeker", matched: false, mine: null, other: null });
   const path = `/matches/${m.body.id}`;
   await anon(gk, "POST", `${path}/decision`, { ok: false });
   assert.deepEqual((await list(sk)).other, null, "Ablehnung bleibt verborgen");
@@ -320,6 +320,72 @@ test("Queer verbunden: getrennt von anderen Apps, nirgends gespeichert, wer sie 
   assert.equal((await u("GET", "/evaluation?app=queer")).body.level, 2, "Auswertung je App getrennt");
   const id = db.prepare("SELECT id FROM users WHERE name = 'toni'").get()!.id as string;
   for (const t of ["seeks", "dialog_seeks", "metrics", "app_state"]) assert.ok(!JSON.stringify(db.prepare(`SELECT * FROM ${t}`).all()).includes(id));
+});
+
+test("Weitergeben: Angebot und Gesuch finden sich anonym in derselben Region", async () => {
+  const u = await user("ulf"), day = (n: number) => new Date(Date.now() + n * 864e5).toISOString().slice(0, 10);
+  const list = async (k: string, kind: string, title: string, extra = {}) =>
+    (await anon(k, "POST", "/listings", { ticket: await ticket(u), kind, title, keywords: "", region: "01", until: day(5), alias: "X", ...extra }));
+  const [o1, o2, o3, w1, w2] = [key(), key(), key(), key(), key()];
+  await list(o1, "offer", "Bohrmaschine", { keywords: "Schlagbohrer Werkzeug" });
+  await list(o2, "offer", "Bohrmaschine", { region: "80" });
+  await list(o3, "offer", "Hammer", { keywords: "Werkzeug" });
+  assert.equal((await list(key(), "offer", "x", { until: "2020-01-01" })).status, 400);
+  await list(w1, "want", "Schlagbohrer", { keywords: "Werkzeug" });
+  const of = async (k: string) => (await anon(k, "GET", "/matches")).body;
+  assert.equal((await of(w1)).length, 1, "andere Region und bloß gleicher Oberbegriff zählen nicht");
+  assert.equal((await of(w1))[0].topic, "Bohrmaschine"); assert.equal((await of(w1))[0].listing, "offer");
+  assert.equal((await of(o1))[0].topic, "Schlagbohrer"); assert.equal((await of(o1))[0].listing, "want");
+  assert.equal((await of(o2)).length, 0);
+  const mine = (await anon(w1, "GET", "/matches")).body[0];
+  const seekId = db.prepare("SELECT s.id FROM seeks s JOIN matches m ON m.guest_hash = s.key_hash WHERE m.id = ?").get(mine.id)!.id;
+  await anon(w1, "DELETE", `/seeks/${seekId}`);
+  assert.equal((await of(o1)).length, 0, "Zurückgezogenes verschwindet auch bei der Gegenseite");
+  await list(w2, "want", "Hammer"); db.exec("UPDATE listings SET until = '2020-01-01' WHERE seek_id IN (SELECT id FROM seeks WHERE title = 'Hammer')");
+  assert.equal((await of(w2)).length, 0, "Abgelaufenes verschwindet");
+  assert.ok(!(await chat(u, "Ich habe eine Bohrmaschine", { contacts: true })).some((e) => e.event === "contact"), "keine Vermischung mit Kontaktgesuchen");
+  const inventory = { region: "01", items: [{ id: "1", name: "Leiter", status: "behalten" }], plans: [] };
+  const item = (await chat(u, "Ich brauche keine Bohrmaschine mehr", { apps: ["weitergeben"], inventory })).find((e) => e.event === "proposal")!.data;
+  assert.equal(item.kind, "item"); assert.equal(item.status, "abzugeben"); assert.match(mock.requests.at(-1)!.system, /Leiter/);
+  await chat(u, "Ich brauche keine Bohrmaschine mehr", { inventory }); assert.doesNotMatch(mock.requests.at(-1)!.system, /Leiter/, "ohne App geht das Inventar nicht an Claude");
+});
+
+test("Übriges Essen: geprüfte Stellen, nachvollziehbar priorisiert", async () => {
+  const token = (await call("POST", "/login", {}, { name: "Mona", password: "sehr-geheim-123" })).body.token;
+  const mod = (m: string, p: string, b?: unknown) => call(m, p, { authorization: `Bearer ${token}` }, b);
+  const u = await user("vera");
+  const taker = async (name: string, extra = {}) => {
+    const id = (await u("POST", "/orgs", { name })).body.find((o: { name: string }) => o.name === name).id;
+    await u("PUT", `/orgs/${id}/profile`, { body: "Wir retten Essen" });
+    assert.equal((await u("PUT", `/orgs/${id}/food`, { region: "01", grp: 1, days: "0123456", cooling: true, portions: 100, contact: "info@example.org", note: "", ...extra })).status, 204);
+    return id;
+  };
+  const day = new Date(Date.now() + 7 * 864e5), closed = String((day.getUTCDay() + 1) % 7);
+  await taker("Foodsharing"); const tafel = await taker("Tafel", { grp: 0, portions: 30 });
+  await taker("Ohne Kühlung", { cooling: false }); await taker("Anderswo", { region: "80" }); await taker("Geschlossen", { days: closed });
+  const ask = async (cooling = true) => (await u("POST", "/food/recommend", { region: "01", day: day.toISOString().slice(0, 10), portions: 50, cooling })).body;
+  assert.equal((await ask()).length, 0, "erst nach Freigabe");
+  assert.equal((await u("GET", "/moderation/food")).status, 403);
+  for (const t of (await mod("GET", "/moderation/food")).body) await mod("POST", `/moderation/food/${t.org_id}`, { approve: true });
+  const rows = await ask();
+  assert.deepEqual(rows.map((r: { org: string }) => r.org), ["Tafel", "Foodsharing"], "Menschen in Not zuerst");
+  assert.ok(rows[0].reasons.includes("Versorgt Menschen in Not") && rows[0].reasons.includes("nimmt bis zu 30 Portionen"));
+  assert.equal((await ask(false)).length, 3);
+  await u("PUT", `/orgs/${tafel}/food`, { region: "01", grp: 0, days: "0123456", cooling: true, portions: 30, contact: "anders@example.org", note: "" });
+  assert.ok(!(await ask()).some((r: { org: string }) => r.org === "Tafel"), "Änderung wird neu geprüft");
+});
+
+test("Interesse an übrigem Essen: für alle, Angewiesene zuerst, ohne es zu verraten", async () => {
+  const u = [await user("willi"), await user("xenia")], until = new Date(Date.now() + 5 * 864e5).toISOString().slice(0, 10);
+  const add = async (k: string, kind: string, title: string, i: number, urgent = false) =>
+    assert.equal((await anon(k, "POST", "/listings", { ticket: await ticket(u[i % 2]), kind, title, keywords: "Lebensmittel", region: "55", until, alias: "X", urgent })).status, 201);
+  const keys = Array.from({ length: 22 }, key), org = key();
+  for (const [i, k] of keys.entries()) await add(k, "want", "Übriges Essen", i, i === 21);
+  await add(org, "offer", "Übriges Essen am Samstag, etwa 40 Portionen", 0);
+  const rows = (await anon(org, "GET", "/matches")).body;
+  assert.equal(rows.length, 20, "mehr als bei Gegenständen, aber begrenzt");
+  assert.ok(!JSON.stringify(rows).includes("urgent"));
+  assert.equal((await anon(keys[21], "GET", "/matches")).body.length, 1, "Angewiesene werden zuerst berücksichtigt");
 });
 
 test("Ältere Datenbank wird ergänzt", async () => {

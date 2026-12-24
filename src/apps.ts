@@ -31,7 +31,9 @@ export type EventsApp = Base & {
   organize?: string;
   prompt: string;
 };
-export type App = PostApp | EventsApp;
+/** Inventar im Browser, anonymer Abgleich von Angebot und Gesuch, Abnehmer für übriges Essen. */
+export type ReuseApp = Base & { kind: "reuse"; nav: string; prompt: string };
+export type App = PostApp | EventsApp | ReuseApp;
 
 /** Fehler, dessen Text der Nutzer sehen darf. */
 export class AppError extends Error {}
@@ -118,6 +120,18 @@ export const APPS: App[] = [{
   note: "Ab 18 Jahren. Wem du was über dich erzählst, entscheidest du. Trefft euch beim ersten Mal an einem öffentlichen Ort und gebt Namen, Adresse und Arbeitgeber nicht vorschnell weiter. An einem gemeinsam genutzten Gerät können andere sehen, dass diese App installiert ist.",
   organize: "Gemeinsam seid ihr sichtbarer: Gründet eine Gruppe, ladet andere mit einem Code ein, sammelt Wissen im gemeinsamen Wiki und tragt Treffen ein. Die Mitgliedschaft ist an eurem Konto gespeichert, ein Benutzername ohne Klarnamen ist deshalb sinnvoll.",
   prompt: "Sie hilft LGBTQIA+ Personen, sich zu vernetzen und zu organisieren. Sucht der Nutzer Anschluss, möchte er etwas bewegen oder spricht er selbst queere Themen an, ermutige ihn freundlich: zu einer Veranstaltung, einem anonymen Gesuch in der App oder dazu, unter „Organisationen“ eine eigene Gruppe zu gründen. Auch Verbündete nutzen die App, schließe also nie aus ihr auf den Nutzer. Dränge nie zu einem Coming-out oder dazu, sich jemandem zu zeigen; ob das sicher ist, kann nur er beurteilen.",
+}, {
+  kind: "reuse", id: "weitergeben", name: "Weitergeben", nav: "Inventar",
+  tagline: "Führt nebenbei Buch, was du hast, abgeben möchtest oder suchst, und bringt es mit anderen zusammen. Findet auch rechtzeitig Abnehmer für übriges Essen von Veranstaltungen.",
+  permissions: ["Claude vermerkt im Chat erwähnte Dinge ohne Rückfrage in deinem Inventar; es liegt nur in diesem Browser und du kannst alles ändern", "Das Inventar geht beim Chatten an Server und Claude API, damit nichts doppelt vermerkt wird, auf unserem Server wird es nicht gespeichert", "Anonym abgeglichen werden nur Dinge, die du abgeben willst oder suchst, und erst nachdem du es im Inventar einschaltest"],
+  prompt: `Der Nutzer hat die App "Weitergeben" installiert. Sie schont Ressourcen, indem Dinge und Essen weitergegeben statt weggeworfen werden.
+- Erwähnt er beiläufig Gegenstände, die ihm gehören und die für andere nützlich sein könnten, vermerke sie still mit note_item. Status "behalten" ist die Regel; "abzugeben" nur, wenn er sagt, dass er etwas nicht mehr braucht oder übrig hat; "gesucht" nur, wenn er etwas braucht. Übrige Lebensmittel bekommen best_before.
+- Frage nie nach, um das Inventar zu vervollständigen, und kommentiere Vermerke nicht. Beachte die vorhandene Liste, statt doppelt zu vermerken.
+- Nicht vermerken: Medikamente, Waffen, Ausweise, Geld, Wertanlagen, Intimes, Sachen anderer.
+- Plant er eine Veranstaltung mit Essen, vermerke sie mit note_plan, sobald der Termin feststeht. Suche mit find_food_takers Abnehmer für Übriges und empfiehl sie einmal, am besten Wochen vorher, mit der Bitte um frühzeitige Absprache. Nenne die Gründe der Reihenfolge. Hilf zuerst, Mengen passend zu planen, damit wenig übrig bleibt.
+- Ist keine Stelle eingetragen und steht web_research zur Verfügung, recherchiere allgemein, welche Stellen im Postleitzahlbereich übriges Essen von Veranstaltungen annehmen (etwa Tafeln, Foodsharing, Unterkünfte, Bahnhofsmission), mit öffentlichen Kontaktdaten und Bedingungen. Der grobe Postleitzahlbereich ist dafür als Ortsangabe erlaubt, die Veranstaltung selbst nicht nennen. Weise darauf hin, dass sich diese Stellen hier auch selbst eintragen können.
+- Weise bei Essen knapp auf durchgehende Kühlung hin und darauf, dass viele Stellen nichts annehmen, was offen am Buffet stand.
+- Vermute nie, dass jemand bedürftig ist.`,
 }];
 export const COMMUNITIES = APPS.filter((a) => a.kind === "events");
 

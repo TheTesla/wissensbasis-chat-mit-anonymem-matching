@@ -33,6 +33,10 @@ function answer(b: Body) {
   const words = (q.match(/\p{L}{5,}/gu) ?? ["nichts"]).join(" ");
   if (/^ich suche/i.test(q) && has("propose_contact_seek") && !result("propose_contact_seek"))
     return call("propose_contact_seek", { topic: q.replace(/^ich suche /i, "").slice(0, 80), description: q });
+  if (/bohrmaschine/i.test(q) && has("note_item") && !result("note_item"))
+    return call("note_item", { name: "Bohrmaschine", status: /brauche keine/i.test(q) ? "abzugeben" : "behalten", keywords: "Bohrer Schlagbohrmaschine" });
+  if (/sommerfest/i.test(q) && has("note_plan") && !result("note_plan"))
+    return call("note_plan", { title: "Sommerfest", day: new Date(Date.now() + 7 * 864e5).toISOString().slice(0, 10), portions: 40, cooling: true });
   if (/klezmer/i.test(q) && has("list_events")) {
     const r = result("list_events");
     if (r === undefined) return call("list_events", {});
@@ -50,9 +54,9 @@ function answer(b: Body) {
   if (/merk|wiki/i.test(q) && !result("propose_wiki_entry")) return call("propose_wiki_entry", { title: words.slice(0, 50), body: q });
   const found = result("wiki_search");
   if (found === undefined) return call("wiki_search", { query: words });
-  if (has("web_research") && /drucker|privatperson/i.test(q) && result("web_research") === undefined) {
+  if (has("web_research") && /drucker|privatperson|nehmen übriges essen/i.test(q) && result("web_research") === undefined) {
     const hit = found.startsWith("[") ? JSON.parse(found).find((e: { research?: string }) => e.research) : undefined;
-    return call("web_research", { question: /privatperson/i.test(q) ? "Wer ist diese Privatperson?" : "Welche Open-Source-3D-Drucker gibt es?", ...(hit && { entry_id: hit.id }) });
+    return call("web_research", { question: /privatperson/i.test(q) ? "Wer ist diese Privatperson?" : /essen/i.test(q) ? "Welche Stellen im Postleitzahlbereich 01 nehmen übriges Essen an?" : "Welche Open-Source-3D-Drucker gibt es?", ...(hit && { entry_id: hit.id }) });
   }
   const titles = found.startsWith("[") ? JSON.parse(found).map((e: { title: string }) => `[[${e.title}]]`).join(", ") : "nichts";
   return text(`**Demo-Antwort** ohne echtes Modell. Im Wiki gefunden: ${titles}.`);

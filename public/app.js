@@ -101,7 +101,7 @@ function sidebar() {
   return h("aside", {},
     h("div", { className: "brand" }, h("img", { src: "/icon.svg", alt: "", width: 28 }), "Wissensnetz"),
     h("button", { className: "primary", onclick: () => { convId = null; go("chat"); $("#input")?.focus(); } }, "Neuer Chat"),
-    h("nav", {}, nav("wiki", "Wiki"), nav("contacts", "Kontakte", waiting()), nav("profile", "Mein Profil"), nav("orgs", "Organisationen"), nav("apps", "Apps"), communities().filter((a) => store.data.apps[a.id]).map((a) => nav(`events:${a.id}`, a.nav)), me.moderator && nav("reports", "Moderation")),
+    h("nav", {}, nav("wiki", "Wiki"), nav("contacts", "Kontakte", waiting()), nav("profile", "Mein Profil"), nav("orgs", "Organisationen"), nav("apps", "Apps"), communities().filter((a) => store.data.apps[a.id]).map((a) => nav(`events:${a.id}`, a.nav)), store.data.apps.weitergeben && nav("inventory", "Inventar"), me.moderator && nav("reports", "Moderation")),
     h("h3", {}, "Verlauf"),
     h("div", { className: "convs" }, store.data.convs.map((c) => h("div", { className: view === "chat" && c.id === convId ? "conv on" : "conv" },
       h("button", { onclick: () => { convId = c.id; go("chat"); } }, c.title),
@@ -119,7 +119,7 @@ function render() {
   $("#app").replaceChildren(sidebar(), h("main", { id: "main" },
     h("button", { className: "burger icon", "aria-label": "Menü", onclick: () => $("#app").classList.toggle("menu") }, "☰"),
     h("div", { id: "view", className: page })));
-  ({ chat: viewChat, wiki: viewWiki, contacts: viewContacts, profile: viewProfile, orgs: viewOrgs, apps: viewApps, events: viewEvents, reports: viewReports })[page]($("#view"), arg);
+  ({ chat: viewChat, wiki: viewWiki, contacts: viewContacts, profile: viewProfile, orgs: viewOrgs, apps: viewApps, events: viewEvents, inventory: viewInventory, reports: viewReports })[page]($("#view"), arg);
 }
 const refreshSidebar = () => $("aside")?.replaceWith(sidebar());
 
@@ -133,7 +133,7 @@ function viewChat(root) {
   const log = h("div", { id: "log" });
   const msgs = conv()?.messages ?? [];
   if (msgs.length) log.append(...msgs.map(bubble));
-  else log.append(h("div", { className: "hello" }, h("h1", {}, `Hallo ${me.name}`), h("p", { className: "muted" }, "Frag etwas, oder lass Wissen aus dem Gespräch ins Wiki übernehmen."), me.orgs.map(profileTip)));
+  else log.append(h("div", { className: "hello" }, h("h1", {}, `Hallo ${me.name}`), h("p", { className: "muted" }, "Frag etwas, oder lass Wissen aus dem Gespräch ins Wiki übernehmen."), me.orgs.map(profileTip), planTips()));
   const input = h("textarea", { id: "input", rows: 2, placeholder: "Nachricht schreiben", "aria-label": "Nachricht",
     onkeydown: (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); form.requestSubmit(); } } });
   const form = h("form", { id: "composer", onsubmit: (e) => {
@@ -168,13 +168,16 @@ async function send(text) {
   try {
     store.save(); render(); paint();
     const s = store.data.settings;
-    const res = await request("POST", "/chat", { messages: history, contacts: s.contacts, research: s.research, apps: Object.keys(store.data.apps), profile: s.profile ? store.data.profile.map((p) => p.text) : [] }, auth(), abort.signal);
+    const res = await request("POST", "/chat", { messages: history, contacts: s.contacts, research: s.research, apps: Object.keys(store.data.apps),
+      ...(store.data.apps.weitergeben && { inventory: { region: s.region || null, items: store.data.inventory.slice(-500).map(({ id, name, status }) => ({ id, name, status })), plans: store.data.plans.slice(-50).map(({ id, title, day }) => ({ id, title, day })) } }), profile: s.profile ? store.data.profile.map((p) => p.text) : [] }, auth(), abort.signal);
     const on = {
       text: ({ t }) => { reply.content += t; status = ""; },
       status: ({ text }) => { status = text; },
       notice: ({ text }) => { reply.notice = text; },
       error: ({ text }) => { reply.notice = text; },
       proposal: (p) => {
+        if (p.kind === "item") return void reply.cards.push(noteItem(p));
+        if (p.kind === "plan") return void reply.cards.push(notePlan(p));
         if (p.kind === "event") { if (store.data.seenEvents.includes(p.event_id)) return; store.data.seenEvents.push(p.event_id); }
         reply.cards.push({ ...p, id: crypto.randomUUID() }); },
       published: (p) => { reply.cards.push({ kind: "published", entry: p.id, title: p.title, updated: p.updated, id: crypto.randomUUID() }); },
@@ -225,6 +228,8 @@ function card(c) {
     c.done ? h("p", { className: "muted" }, c.done) : [h("p", {}, "Soll ich etwas formulieren? Veröffentlicht wird erst, wenn du es freigibst."), h("div", { className: "row" },
       h("button", { className: "primary", onclick: () => { if (running) return toast("Bitte die laufende Antwort abwarten."); done("angenommen"); send(`Ja, formuliere bitte einen ${appOf(c).post.label}: ${c.topic}`); } }, "Ja, formulieren"),
       h("button", { onclick: () => done("abgelehnt") }, "Nein danke"))]);
+  if (c.kind === "noted") return h("p", { className: "muted" }, `Im Inventar vermerkt: ${c.name} (${c.status}) `, c.done ? `· ${c.done}`
+    : h("button", { className: "link", onclick: act(async () => { await undoNote(c); done("rückgängig gemacht"); }) }, "Rückgängig"));
   if (c.kind === "event") return h("section", { className: "card" }, h("small", { className: "muted" }, `Vorschlag der App „${appName(c.app)}“`), eventInfo(c),
     c.done ? h("p", { className: "muted" }, c.done) : h("div", { className: "row" }, [["Guter Vorschlag", true], ["Passt nicht", false]].map(([t, helpful]) =>
       h("button", { onclick: act(async () => { await api("POST", "/evaluation/feedback", { app: c.app, helpful }); done("Danke. Deine Antwort fließt nur anonym in die Auswertung ein."); }) }, t))));
@@ -346,7 +351,7 @@ function viewProfile(root) {
     h("button", { className: "danger", onclick: act(async () => {
       if (!confirm("Konto und alle Daten endgültig löschen?")) return;
       // Erst die anonymen Daten: Der Server könnte sie dem Konto später nicht mehr zuordnen.
-      const path = { entry: "entries", seek: "seeks", guest: "matches" };
+      const path = { entry: "entries", seek: "seeks", listing: "seeks", guest: "matches" };
       for (const k of [...store.data.keyring]) {
         await anon(k.key, "DELETE", `/${path[k.kind]}/${k.id}`).catch((e) => { if (e.status !== 404) throw e; });
         dropKey(k.id);
@@ -364,11 +369,18 @@ async function poll() {
   const lists = await Promise.all(store.data.keyring.filter((k) => k.kind !== "entry").map((k) =>
     anon(k.key, "GET", "/matches").then((r) => r.map((m) => ({ ...m, keyId: k.id }))).catch(() => matches.filter((m) => m.keyId === k.id))));
   if (me !== user) return;
-  const next = lists.flat();
+  let next = lists.flat();
+  // Eigenes Angebot trifft eigenes Gesuch: Nur der Browser kann das erkennen, also hier still auflösen.
+  const twice = next.filter((m, i) => next.findIndex((x) => x.id === m.id) !== i);
+  if (twice.length) {
+    next = next.filter((m) => !twice.some((t) => t.id === m.id));
+    for (const m of twice) anon(store.data.keyring.find((k) => k.id === m.keyId).key, "DELETE", `/matches/${m.id}`).catch(() => {});
+  }
   for (const m of next) {
     const old = matches.find((x) => x.id === m.id);
     m.unread = m.matched && (old ? old.unread || !old.matched : !store.data.opened.includes(m.id));
-    if (!old && m.role === "seeker" && m.mine === null) toast(`Dein Thema „${m.topic}“ wurde angesprochen.`);
+    if (!old && m.listing && m.mine === null) toast(m.listing === "offer" ? `Passendes Angebot: ${m.topic}` : `Jemand sucht: ${m.topic}`);
+    else if (!old && m.role === "seeker" && m.mine === null) toast(`Dein Thema „${m.topic}“ wurde angesprochen.`);
     if (m.unread && !old?.unread) toast(`Match zum Thema „${m.topic}“!`);
   }
   const changed = JSON.stringify(next) !== JSON.stringify(matches);
@@ -387,7 +399,7 @@ function viewContacts(root) {
     h("h2", {}, "Treffer"),
     h("div", { className: "list" }, matches.length ? matches.map((m) => h("div", { className: "item" }, h("strong", {}, m.topic),
       m.matched ? h("span", { className: "badge match" }, `Match mit ${m.other}`) : null,
-      h("p", {}, m.matched ? "Ihr könnt euch jetzt unterhalten." : m.mine === 1 ? "Du möchtest Kontakt. Noch kein Match." : m.mine === 0 ? "Du hast abgelehnt." : m.role === "seeker" ? "Jemand hat dein Thema angesprochen." : "Jemand sucht Kontakt zu diesem Thema."),
+      h("p", {}, m.matched ? "Ihr könnt euch jetzt unterhalten." : m.mine === 1 ? "Du möchtest Kontakt. Noch kein Match." : m.mine === 0 ? "Du hast abgelehnt." : m.listing ? (m.listing === "offer" ? "Jemand in deiner Region gibt das ab." : "Jemand in deiner Region sucht das.") : m.role === "seeker" ? "Jemand hat dein Thema angesprochen." : "Jemand sucht Kontakt zu diesem Thema."),
       h("div", { className: "row" },
         m.matched && h("button", { className: "primary", onclick: act(() => openTalk(m)) }, m.unread ? "Chat öffnen (neu)" : "Chat öffnen"),
         !m.matched && m.mine !== 1 && h("button", { className: "primary", onclick: act(() => decide(m.id, true)) }, "Kontakt gewünscht"),
@@ -472,7 +484,8 @@ function viewOrgs(root) {
   root.append(h("header", {}, h("h1", {}, "Organisationen")), h("p", { className: "muted" }, "Mitglieder können gemeinsame Wiki-Einträge lesen und bearbeiten."), h("div", {}, me.orgs.map(profileTip)),
     h("div", { className: "list" }, me.orgs.map((o) => h("div", { className: "item" }, h("strong", {}, o.name), h("p", {}, "Einladungscode: ", h("code", {}, o.invite)),
       h("div", { className: "row" }, h("button", { onclick: act(() => editProfile(o)) }, o.profile_id ? "Öffentliches Profil bearbeiten" : "Öffentliches Profil anlegen"),
-        o.profile_id && h("button", { onclick: () => editEvent(o) }, "Veranstaltung eintragen"), h("button", { onclick: act(async () => {
+        o.profile_id && h("button", { onclick: () => editEvent(o) }, "Veranstaltung eintragen"),
+        o.profile_id && h("button", { onclick: act(() => editTaker(o)) }, "Übriges Essen annehmen"), h("button", { onclick: act(async () => {
         if (!confirm(`„${o.name}“ verlassen? Verlässt das letzte Mitglied die Organisation, werden ihre Einträge gelöscht.`)) return;
         me.orgs = await api("DELETE", `/orgs/${o.id}/membership`); render();
       }) }, "Verlassen"))))),
@@ -514,7 +527,11 @@ function viewApps(root) {
             const state = store.newKey(); sessionStorage.setItem("app-state", state);
             location.href = (await api("POST", `/apps/${a.id}/authorize`, { state })).url;
           }) }, `Mit ${a.name} verbinden`),
-          con && h("button", { onclick: () => set({}) }, "Trennen"), inst && !post && h("button", { className: "primary", onclick: () => go(`events:${a.id}`) }, "Öffnen"), inst && h("button", { onclick: () => set(null) }, "Entfernen")));
+          con && h("button", { onclick: () => set({}) }, "Trennen"), inst && !post && h("button", { className: "primary", onclick: () => go(a.kind === "reuse" ? "inventory" : `events:${a.id}`) }, "Öffnen"), inst && h("button", { onclick: act(async () => {
+            // Ohne die App sähe der Nutzer seine laufenden Angebote nicht mehr, also vorher zurückziehen.
+            if (a.kind === "reuse") { for (const it of store.data.inventory) await relist(it); await poll(); }
+            set(null);
+          }) }, "Entfernen")));
     })));
 }
 /** Rückkehr von der Anmeldung beim Dienst (/apps/<id>/callback). */
@@ -584,11 +601,155 @@ function editEvent(o) {
   const today = new Date().toLocaleDateString("sv");
   dialog(`Veranstaltung: ${o.name}`, h("p", {}, "Die Moderation prüft den Eintrag, bevor er in der App erscheint."), h("form", { onsubmit: act(async (e) => {
     const f = Object.fromEntries(new FormData(e.target)); if (!f.url) delete f.url;
-    await api("POST", `/orgs/${o.id}/events`, f); closeDialog(); toast("Eingereicht. Die Moderation prüft den Eintrag.");
+    const { food, ...event } = f;
+    await api("POST", `/orgs/${o.id}/events`, event); closeDialog();
+    if (food) { store.data.plans.push({ id: crypto.randomUUID(), title: f.title.slice(0, 100), day: f.day, portions: Number(food), cooling: true }); store.save(); } toast("Eingereicht. Die Moderation prüft den Eintrag.");
   }) }, field("Erscheint in", h("select", { name: "app" }, communities().map((a) => h("option", { value: a.id }, a.name)))), field("Titel", h("input", { name: "title", required: true, maxLength: 150 })), field("Datum", h("input", { name: "day", type: "date", min: today, required: true })), field("Uhrzeit", h("input", { name: "time", type: "time", required: true })),
     field("Ort", h("input", { name: "place", required: true, maxLength: 200 }), "Öffentlich sichtbar. Nennt aus Sicherheitsgründen bei Bedarf nur die Stadt und die genaue Adresse erst nach Anmeldung."),
     field("Beschreibung", h("textarea", { name: "body", rows: 5, required: true, maxLength: 3000 })), field("Link zur Anmeldung (optional)", h("input", { name: "url", type: "url", maxLength: 500 })),
+    store.data.apps.weitergeben && field("Übrige Portionen Essen, geschätzt (optional)", h("input", { name: "food", type: "number", min: 1, max: 10000 }), "Bleibt in deinem Browser. Du bekommst vorab Empfehlungen, wer Übriges abnimmt."),
     h("div", { className: "row" }, h("button", { className: "primary" }, "Einreichen"))));
+}
+
+// ---------- Weitergeben ----------
+const day = (d) => new Date(`${d}T12:00`).toLocaleDateString("de", { weekday: "short", day: "numeric", month: "long" });
+const isoIn = (days) => new Date(Date.now() + days * 864e5).toISOString().slice(0, 10);
+const STATUS = { abzugeben: "Abzugeben", gesucht: "Gesucht", behalten: "Behalten" };
+const listed = (it) => it.listing && store.data.keyring.some((k) => k.id === it.listing);
+const expired = (it) => it.best_before && it.best_before < isoIn(0);
+/** Vermerkt still; die zurückgegebene Karte erlaubt nur das Rückgängigmachen. */
+function noteItem({ id, name, status, keywords = "", best_before }) {
+  const inv = store.data.inventory, old = inv.find((x) => x.id === id) ?? inv.find((x) => x.name.toLowerCase() === name.toLowerCase());
+  const before = old && { name: old.name, status: old.status, keywords: old.keywords, best_before: old.best_before };
+  const it = old ?? { id: crypto.randomUUID() };
+  Object.assign(it, { name, status, keywords, best_before });
+  if (!old) inv.push(it);
+  store.save(); relist(it).then(sync).catch((e) => toast(e.message));
+  return { kind: "noted", id: crypto.randomUUID(), item: it.id, name, status, before };
+}
+async function undoNote(c) {
+  const it = store.data.inventory.find((x) => x.id === c.item);
+  if (!it) return;
+  if (!c.before) return removeItem(it);
+  Object.assign(it, c.before); store.save(); await relist(it); await sync();
+}
+function notePlan({ id, title, day: d, portions, cooling }) {
+  const old = store.data.plans.find((x) => x.id === id), p = old ?? { id: crypto.randomUUID() };
+  Object.assign(p, { title, day: d, portions, cooling }); if (!old) store.data.plans.push(p); store.save();
+  return { kind: "noted", id: crypto.randomUUID(), name: title, status: `geplant am ${day(d)}`, done: "Abnehmer für Übriges stehen im Inventar" };
+}
+/** Zieht einen Eintrag aus dem anonymen Abgleich zurück; sync stellt ihn bei Bedarf neu ein. */
+async function relist(it) {
+  if (!it.listing) return;
+  const k = store.data.keyring.find((x) => x.id === it.listing);
+  if (k) { await anon(k.key, "DELETE", `/seeks/${k.id}`).catch((e) => { if (e.status !== 404) throw e; }); dropKey(k.id); }
+  delete it.listing; delete it.until; store.save();
+}
+async function removeItem(it) { await relist(it); store.data.inventory = store.data.inventory.filter((x) => x !== it); store.save(); }
+async function share(it) {
+  if (!store.data.settings.region) throw new Error("Bitte zuerst deine Region einstellen.");
+  it.until = it.best_before ?? isoIn(60);
+  await anonCreate("/listings", { kind: it.status === "gesucht" ? "want" : "offer", title: it.name, keywords: it.keywords ?? "", region: store.data.settings.region, until: it.until, alias: alias(), urgent: Boolean(it.urgent) }, "listing", it.name);
+  it.listing = store.data.keyring.at(-1).id; store.save();
+}
+/** Essens-Interesse und Veranstaltungsangebote stellt der Nutzer ausdrücklich ein; sie hängen nicht am automatischen Abgleich. */
+const explicit = (it) => it.foodWish || it.plan;
+let syncing = null;
+/** Gleicht Abzugebendes und Gesuchtes ab, sofern der Nutzer das eingeschaltet hat. */
+function sync() {
+  return (syncing ??= (async () => {
+    for (const it of store.data.inventory) if (it.until && it.until < isoIn(0)) await relist(it);
+    if (!store.data.apps.weitergeben || !store.data.settings.region) return;
+    for (const it of [...store.data.inventory]) if ((store.data.settings.autoshare || explicit(it)) && it.status !== "behalten" && !listed(it) && !expired(it)) await share(it);
+    await poll();
+  })().finally(() => { syncing = null; }));
+}
+const FOOD = "Übriges Essen";
+const foodWish = () => store.data.inventory.find((x) => x.foodWish);
+/** Jeder kann Interesse an übrigem Essen einstellen, ohne Nachweis oder Begründung. */
+function foodBox() {
+  const wish = foodWish(), urgent = h("input", { type: "checkbox", checked: wish?.urgent });
+  return h("section", { className: "card" }, h("h4", {}, "Übriges Essen bekommen"),
+    h("p", {}, "Bleibt in deiner Region nach einer Veranstaltung Essen übrig, erfährst du es unter „Kontakte“. Das steht allen offen, einen Nachweis brauchst du nicht."),
+    h("label", { className: "toggle" }, urgent, "Ich bin gerade besonders darauf angewiesen"),
+    h("small", { className: "muted" }, "Freiwillig. Damit wirst du bei vielen Interessierten zuerst berücksichtigt. Es ist mit keinem Namen verknüpft und wird den Veranstaltern nicht angezeigt."),
+    h("div", { className: "row" }, h("button", { className: wish ? "" : "primary", onclick: act(async () => {
+      if (!store.data.settings.region) throw new Error("Bitte zuerst deine Region einstellen.");
+      if (wish) await removeItem(wish);
+      const it = { id: crypto.randomUUID(), name: FOOD, status: "gesucht", keywords: "Lebensmittel Buffet Catering", foodWish: true, urgent: urgent.checked };
+      store.data.inventory.push(it); store.save(); await share(it); await poll(); toast("Interesse eingestellt"); render();
+    }) }, wish ? "Aktualisieren" : "Interesse einstellen"), wish && h("button", { onclick: act(async () => { await removeItem(wish); await poll(); render(); }) }, "Zurückziehen")));
+}
+/** Bietet Übriges einer Veranstaltung anonym an, ohne ihren Namen zu nennen. */
+async function offerFood(p) {
+  const it = { id: crypto.randomUUID(), name: `${FOOD} am ${day(p.day)}, etwa ${p.portions} Portionen`, status: "abzugeben", keywords: "Lebensmittel Buffet Catering", best_before: p.day, plan: p.id };
+  store.data.inventory.push(it); store.save(); await share(it); await poll();
+}
+const planActions = (p) => [
+  store.data.inventory.some((x) => x.plan === p.id && listed(x)) ? h("span", { className: "badge match" }, "Privatpersonen anonym angeboten")
+    : h("button", { onclick: act(async () => { await offerFood(p); toast("Anonym angeboten. Interessierte erscheinen unter „Kontakte“."); render(); }) }, "Auch Privatpersonen anbieten"),
+  h("button", { onclick: () => {
+    if (running) return toast("Bitte die laufende Antwort abwarten.");
+    if (!store.data.settings.research) return toast("Bitte im Chat zuerst „Webrecherche“ einschalten.");
+    convId = null; view = "chat"; send(`Welche Stellen im Postleitzahlbereich ${store.data.settings.region} nehmen übriges Essen von Veranstaltungen an? Bitte recherchiere das.`);
+  } }, "Weitere Stellen recherchieren")];
+const upcomingPlans = () => store.data.plans.filter((p) => p.day >= isoIn(0)).sort((a, b) => a.day.localeCompare(b.day));
+function takerInfo(p) {
+  const box = h("div", {}, h("p", { className: "muted" }, "Suche Abnehmer"));
+  api("POST", "/food/recommend", { region: store.data.settings.region, day: p.day, portions: p.portions, cooling: p.cooling }).then((rows) => box.replaceChildren(
+    rows.length ? h("ol", {}, rows.map((r) => h("li", {}, r.profile_id ? h("button", { className: "link", onclick: act(() => openEntry(r.profile_id)) }, r.org) : r.org, `: ${r.reasons.join(", ")}. Kontakt: ${r.contact}`, r.note && h("small", {}, ` ${r.note}`))))
+      : h("p", {}, "Für diesen Tag ist noch keine Stelle eingetragen. Lass Claude welche recherchieren oder biete das Essen auch Privatpersonen an."),
+    h("small", { className: "muted" }, "Sprich die Übergabe früh ab. Das Essen muss durchgehend gekühlt bleiben, und viele Stellen nehmen nichts an, was offen am Buffet stand."))).catch((e) => box.replaceChildren(e.message));
+  return box;
+}
+/** Empfehlung auf der Startseite: in den letzten drei Wochen vor einer Veranstaltung. */
+const planTips = () => store.data.apps.weitergeben && store.data.settings.region ? upcomingPlans().filter((p) => p.day <= isoIn(21) && !p.hidden).slice(0, 2).map((p) => h("section", { className: "card tip" },
+  h("h4", {}, `${p.title} am ${day(p.day)}: Wohin mit übrigem Essen?`), takerInfo(p), h("div", { className: "row" }, planActions(p), h("button", { onclick: () => { p.hidden = true; store.save(); render(); } }, "Erledigt")))) : null;
+function viewInventory(root) {
+  const s = store.data.settings, inv = store.data.inventory, plans = upcomingPlans();
+  const name = h("input", { required: true, minLength: 2, maxLength: 100, placeholder: "z. B. Bohrmaschine", "aria-label": "Gegenstand" });
+  const status = h("select", { "aria-label": "Status" }, Object.entries(STATUS).map(([v, l]) => h("option", { value: v }, l)));
+  const lists = h("div"), fill = (q = "") => lists.replaceChildren(...Object.entries(STATUS).flatMap(([st, label]) => {
+    const rows = inv.filter((x) => x.status === st && x.name.toLowerCase().includes(q.toLowerCase())).sort((a, b) => (a.best_before ?? "9").localeCompare(b.best_before ?? "9") || a.name.localeCompare(b.name));
+    return [h("h2", {}, `${label} (${rows.length})`), h("div", { className: "list tight" }, rows.map((it) => h("div", { className: "item line" }, h("span", {}, h("strong", {}, it.name),
+      it.best_before && h("span", { className: "badge" }, expired(it) ? "abgelaufen" : `bis ${day(it.best_before)}`), listed(it) && h("span", { className: "badge match" }, "Im Abgleich")),
+      h("select", { "aria-label": `Status von ${it.name}`, onchange: act(async (e) => { it.status = e.target.value; store.save(); await relist(it); await sync(); render(); }) }, Object.entries(STATUS).map(([v, l]) => h("option", { value: v, selected: v === st }, l))),
+      st !== "behalten" && !listed(it) && !s.autoshare && !expired(it) && h("button", { onclick: act(async () => { await share(it); await poll(); render(); }) }, "Abgleichen"),
+      h("button", { className: "icon", "aria-label": `${it.name} entfernen`, onclick: act(async () => { if (listed(it) && !confirm("Entfernen? Zugehörige Kontakte und Chats werden gelöscht.")) return; await removeItem(it); await poll(); render(); }) }, "×"))))];
+  }));
+  fill();
+  root.append(h("div", {}, h("h1", {}, "Inventar"), h("p", { className: "muted" }, "Claude führt es nebenbei, wenn du im Chat etwas erwähnst. Es liegt nur in diesem Browser. Andere erfahren nur von Dingen im Abgleich, und zwar Bezeichnung, Suchbegriffe und Region, nicht von wem."),
+    h("section", { className: "card" }, h("div", { className: "row" }, h("label", { className: "toggle" }, "Region (erste zwei Ziffern der Postleitzahl)",
+      h("input", { className: "region", value: s.region, maxLength: 2, inputMode: "numeric", "aria-label": "Region", onchange: act(async (e) => {
+        if (!/^\d{2}$/.test(e.target.value)) { e.target.value = s.region; throw new Error("Bitte zwei Ziffern eingeben."); }
+        s.region = e.target.value; store.save(); for (const it of inv) await relist(it); await sync(); render();
+      }) }))),
+      h("label", { className: "toggle" }, h("input", { type: "checkbox", checked: s.autoshare, onchange: act(async (e) => {
+        if (e.target.checked && !s.region) { e.target.checked = false; throw new Error("Bitte zuerst deine Region einstellen."); }
+        s.autoshare = e.target.checked; store.save(); if (s.autoshare) await sync(); else for (const it of inv) if (!explicit(it)) await relist(it); await poll(); render();
+      }) }), "Abzugebendes und Gesuchtes automatisch anonym abgleichen")), foodBox(),
+    plans.length ? [h("h2", {}, "Geplante Veranstaltungen mit Essen"), h("div", { className: "list" }, plans.map((p) => h("div", { className: "item" }, h("strong", {}, `${p.title}, ${day(p.day)}`), h("p", {}, `Etwa ${p.portions} Portionen könnten übrig bleiben${p.cooling ? ", Kühlung nötig" : ""}.`),
+      s.region ? takerInfo(p) : h("p", { className: "notice" }, "Stell oben deine Region ein, dann erscheinen hier Abnehmer."),
+      h("div", { className: "row" }, s.region && planActions(p), h("button", { onclick: act(async () => { for (const it of inv.filter((x) => x.plan === p.id)) await removeItem(it); store.data.plans = store.data.plans.filter((x) => x !== p); store.save(); await poll(); render(); }) }, "Entfernen")))))] : null,
+    h("form", { className: "row", onsubmit: act(async (e) => { noteItem({ name: name.value.trim(), status: status.value }); render(); }) }, name, status, h("button", { className: "primary" }, "Hinzufügen")),
+    inv.length > 8 && h("input", { type: "search", placeholder: "Inventar durchsuchen", "aria-label": "Inventar durchsuchen", oninput: (e) => fill(e.target.value) }), lists));
+}
+async function editTaker(o) {
+  const { groups, taker: t } = await api("GET", `/orgs/${o.id}/food`), days = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
+  dialog(`Übriges Essen annehmen: ${o.name}`, t && h("p", { className: "notice" }, t.approved ? "Euer Eintrag ist freigegeben. Änderungen werden neu geprüft." : "Euer Eintrag wartet auf Freigabe."),
+    h("form", { onsubmit: act(async (e) => {
+      const f = new FormData(e.target);
+      if (!f.getAll("day").length) throw new Error("Bitte mindestens einen Tag wählen.");
+      await api("PUT", `/orgs/${o.id}/food`, { region: f.get("region"), grp: Number(f.get("grp")), days: f.getAll("day").join(""), cooling: f.has("cooling"), portions: Number(f.get("portions")), contact: f.get("contact"), note: f.get("note") });
+      closeDialog(); toast("Eingereicht. Die Moderation prüft den Eintrag.");
+    }) }, field("Was trifft auf euch zu?", h("select", { name: "grp" }, groups.map((g, i) => h("option", { value: i, selected: t?.grp === i }, g))), "Empfohlen wird in dieser Reihenfolge."),
+      field("Region", h("input", { name: "region", value: t?.region ?? store.data.settings.region, required: true, pattern: "\\d{2}", maxLength: 2 }), "Erste zwei Ziffern der Postleitzahl"),
+      h("div", { className: "field" }, h("span", {}, "Annahme an"), h("div", { className: "row" }, days.map((d, i) => h("label", { className: "toggle" }, h("input", { type: "checkbox", name: "day", value: (i + 1) % 7, checked: t?.days.includes(String((i + 1) % 7)) }), d)))),
+      field("Höchstens Portionen", h("input", { name: "portions", type: "number", min: 1, max: 10000, value: t?.portions ?? 50, required: true })),
+      h("label", { className: "toggle field" }, h("input", { type: "checkbox", name: "cooling", checked: t?.cooling }), "Wir können kühlen"),
+      field("Kontakt für Absprachen", h("input", { name: "contact", value: t?.contact ?? "", required: true, maxLength: 200 }), "Für Veranstalter sichtbar. Am besten eine Funktionsadresse, keine private."),
+      field("Hinweise", h("textarea", { name: "note", rows: 2, value: t?.note ?? "", maxLength: 500 })),
+      h("div", { className: "row" }, h("button", { className: "primary" }, "Einreichen"), t && h("button", { type: "button", className: "danger", onclick: act(async () => { await api("DELETE", `/orgs/${o.id}/food`); closeDialog(); toast("Entfernt"); }) }, "Austragen"))));
 }
 
 // ---------- Melden und Moderation ----------
@@ -597,10 +758,13 @@ const reportButton = (submit, hint = "") => h("button", { onclick: act(async () 
   if (reason) { await submit(reason); toast("Danke, die Meldung ist eingegangen."); }
 }) }, "Melden");
 async function viewReports(root) {
-  const list = h("div", { className: "list" }), queue = h("div", { className: "list" }), kinds = { entry: "Öffentlicher Eintrag", seek: "Kontaktgesuch", match: "Kontakt-Chat" };
-  root.append(h("header", {}, h("h1", {}, "Moderation")), h("p", { className: "muted" }, "Wer gemeldet hat, wird nicht gespeichert."), h("h2", {}, "Meldungen"), list, h("h2", {}, "Veranstaltungen zur Freigabe"), queue);
+  const list = h("div", { className: "list" }), queue = h("div", { className: "list" }), takers = h("div", { className: "list" }), kinds = { entry: "Öffentlicher Eintrag", seek: "Kontaktgesuch", match: "Kontakt-Chat" };
+  root.append(h("header", {}, h("h1", {}, "Moderation")), h("p", { className: "muted" }, "Wer gemeldet hat, wird nicht gespeichert."), h("h2", {}, "Meldungen"), list, h("h2", {}, "Veranstaltungen zur Freigabe"), queue, h("h2", {}, "Essens-Abnehmer zur Freigabe"), takers);
   try {
-    const [rows, events] = await Promise.all([api("GET", "/moderation/reports"), api("GET", "/moderation/events")]);
+    const [rows, events, food] = await Promise.all([api("GET", "/moderation/reports"), api("GET", "/moderation/events"), api("GET", "/moderation/food")]);
+    const judgeTaker = (t, approve) => act(async () => { if (!approve && !confirm(`„${t.org}“ ablehnen?`)) return; await api("POST", `/moderation/food/${t.org_id}`, { approve }); render(); });
+    takers.replaceChildren(...(food.length ? food.map((t) => h("div", { className: "item" }, h("strong", {}, t.org), h("p", {}, `${t.group} · Region ${t.region} · bis ${t.portions} Portionen · ${t.contact}`), t.note && h("p", {}, t.note),
+      h("div", { className: "row" }, h("button", { className: "primary", onclick: judgeTaker(t, true) }, "Freigeben"), h("button", { className: "danger", onclick: judgeTaker(t, false) }, "Ablehnen")))) : [h("p", { className: "muted" }, "Nichts zu prüfen.")]));
     const judge = (e, approve) => act(async () => { if (!approve && !confirm(`„${e.title}“ ablehnen und löschen?`)) return; await api("POST", `/moderation/events/${e.id}`, { approve }); render(); });
     queue.replaceChildren(...(events.length ? events.map((e) => h("div", { className: "item" }, h("span", { className: "badge" }, appName(e.app)), eventInfo(e), h("div", { className: "row" }, h("button", { className: "primary", onclick: judge(e, true) }, "Freigeben"), h("button", { className: "danger", onclick: judge(e, false) }, "Ablehnen"))))
       : [h("p", { className: "muted" }, "Nichts zu prüfen. Achte bei Einträgen darauf, dass die Organisation echt ist; im Zweifel dort nachfragen.")]));
@@ -617,7 +781,7 @@ async function start() {
   if (!localStorage.getItem(TOKEN)) return renderLogin();
   try { [me, catalog] = await Promise.all([api("GET", "/me"), api("GET", "/apps")]); }
   catch (e) { if (e.status === 401) localStorage.removeItem(TOKEN); else toast(e.message); return renderLogin(); }
-  store.open(me.id); view = "chat"; convId = null; await finishConnect(); render(); poll();
+  store.open(me.id); view = "chat"; convId = null; await finishConnect(); render(); poll(); sync().catch(() => {});
 }
 setInterval(poll, 10_000);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });

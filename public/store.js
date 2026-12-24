@@ -1,6 +1,6 @@
 // Alles in dieser Datei bleibt im Browser: Profil, Chatverläufe und der Schlüsselbund.
 // Der Schlüsselbund ist der EINZIGE Ort, an dem steht, welche anonymen Schlüssel zusammengehören.
-const empty = () => ({ profile: [], convs: [], keyring: [], seenSeeks: [], opened: [], hiddenTips: [], seenEvents: [], rated: [], apps: {}, settings: { profile: false, contacts: false, research: true, alias: "" } });
+const empty = () => ({ profile: [], convs: [], keyring: [], seenSeeks: [], opened: [], hiddenTips: [], seenEvents: [], rated: [], inventory: [], plans: [], apps: {}, settings: { profile: false, contacts: false, research: true, region: "", autoshare: false, alias: "" } });
 let slot = null;
 export let data = empty();
 
@@ -38,6 +38,8 @@ export async function importBackup(file, pass) {
   // Zusammenführen statt überschreiben, damit kein vorhandener Schlüssel verloren geht.
   const merge = (a, b, k) => [...a, ...b.filter((x) => !a.some((y) => y[k] === x[k]))];
   data.profile = merge(data.profile, old.profile, "id");
+  data.inventory = merge(data.inventory, old.inventory ?? [], "id");
+  data.plans = merge(data.plans, old.plans ?? [], "id");
   data.convs = merge(data.convs, old.convs, "id");
   data.keyring = merge(data.keyring, old.keyring, "id");
   data.seenSeeks = [...new Set([...data.seenSeeks, ...old.seenSeeks])];

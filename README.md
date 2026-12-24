@@ -24,6 +24,8 @@ Den Kontaktablauf testest du mit zwei Browserprofilen: In A „Kontaktvorschläg
 | Daten | Ort | Wer kann sie sehen |
 |---|---|---|
 | Profil, Chatverlauf, Schlüsselbund | nur Browser (`localStorage`, unverschlüsselt) | Nutzer; Claude API, soweit im Chat gesendet |
+| Inventar, geplante Veranstaltungen | nur Browser | Nutzer; beim Chatten Server und Claude API, ohne Speicherung |
+| Angebot oder Gesuch im Abgleich | Server, nur an anonymem Schlüssel | Gegenseite sieht nur die Bezeichnung |
 | Privater Wiki-Eintrag | Server, am Konto | Nutzer, technisch auch der Betreiber |
 | Organisationseintrag | Server | Mitglieder (lesen und bearbeiten), Betreiber |
 | Öffentlicher Eintrag | Server, mit Name oder anonym | alle angemeldeten Nutzer |
@@ -97,6 +99,20 @@ Der Zweck steht offen in der App, und sie wirkt nur bei Nutzern, die sie selbst 
 
 **Grenze:** Das zeigt, ob Vorschläge passen und Gespräche gut laufen, nicht ob Antisemitismus, Rassismus oder Queerfeindlichkeit zurückgehen. Es antworten nur Freiwillige. Einen Wirkungsnachweis könnte nur eine begleitende Studie mit Einwilligung liefern.
 
+### Weitergeben
+
+Schont Ressourcen, indem Dinge und Essen weitergegeben statt weggeworfen werden.
+
+- **Inventar:** Claude vermerkt im Chat erwähnte Dinge ohne Rückfrage als behalten, abzugeben oder gesucht. Es liegt nur im Browser, ist unter „Inventar“ einsehbar, und jeder Vermerk lässt sich rückgängig machen.
+- **Abgleich:** Einmal eingeschaltet, werden abzugebende und gesuchte Dinge automatisch anonym abgeglichen. Verglichen wird innerhalb derselben Region (erste zwei Ziffern der Postleitzahl) anhand von Bezeichnung und Synonymen. Beide Seiten müssen zustimmen, bevor sie schreiben können. Einträge verfallen nach spätestens 90 Tagen, Lebensmittel zum angegebenen Datum.
+- **Übriges Essen:** Erfährt Claude von einer geplanten Veranstaltung, erscheinen ab drei Wochen vorher Abnehmer auf der Startseite und jederzeit im Inventar. Vorgeschlagen werden nur Organisationen, die sich selbst eintragen und die die Moderation freigibt.
+- **Stellen finden:** Ist niemand eingetragen, recherchiert Claude auf Knopfdruck passende Stellen im Postleitzahlbereich. Das Ergebnis landet in der öffentlichen Wissensbasis und hilft auch den nächsten.
+- **Interesse einstellen kann jeder:** Unter „Inventar“ meldet man anonym Interesse an übrigem Essen an, ohne Nachweis. Veranstalter können Übriges zusätzlich Privatpersonen anbieten; der Name der Veranstaltung wird dabei nicht genannt.
+- **Priorität bei Stellen:** zuerst Stellen, die Menschen in Not versorgen, dann Lebensmittelretter, dann Vereine; danach, ob die Menge passt. Tag und Kühlung müssen stimmen. Die Gründe stehen dabei.
+- **Priorität bei Privatpersonen:** Wer freiwillig angibt, gerade besonders darauf angewiesen zu sein, wird zuerst berücksichtigt. Die Angabe hängt nur am anonymen Schlüssel und wird niemandem angezeigt. Vermutet wird Armut nie. Prüfen lässt sich die Angabe nicht.
+
+**Vor dem Start:** Lebensmittelhygiene und Haftung mit den Stellen klären. Verkauf ist nicht vorgesehen. Verbotene oder zurückgerufene Waren filtert bisher niemand automatisch.
+
 ## Melden und Moderation
 
 Öffentliche Einträge, Gesuche und Kontakt-Chats lassen sich melden. Wer meldet, wird nicht gespeichert. Konten aus `MODERATORS` sehen die Meldungen und können Inhalte entfernen. Einen Kontakt-Chat sieht die Moderation erst, wenn eine der beiden Personen ihn meldet. Entfernte Rechercheartikel legt die Automatik unter demselben Titel nicht wieder an.
@@ -118,12 +134,14 @@ Die Weboberfläche nutzt dieselbe API. Konto-Aufrufe senden `Authorization: Bear
 | `GET`, `DELETE /api/me` | Konto ansehen, löschen |
 | `POST /api/orgs`, `/orgs/join`; `DELETE /api/orgs/:id/membership`; `PUT`, `DELETE /api/orgs/:id/profile` | Organisationen |
 | `GET /api/entries?q=&scope=`, `POST`; `GET`, `PUT`, `DELETE /api/entries/:id` | Wiki |
-| `POST /api/chat` | `{messages, profile?, contacts?, research?, apps?}`, antwortet als Server-Sent Events: `text`, `status`, `proposal`, `contact`, `published`, `notice`, `error`, `done` |
+| `POST /api/chat` | `{messages, profile?, contacts?, research?, apps?, inventory?}`, antwortet als Server-Sent Events: `text`, `status`, `proposal`, `contact`, `published`, `notice`, `error`, `done` |
 | `POST /api/anonymize` | `{title, body}` anonymisiert formulieren |
 | `GET /api/apps`; `POST /api/apps/:id/authorize`, `/connect`, `/publish` | App-Katalog, Verbindung, Veröffentlichen |
 | `POST /api/entries/:id/report`, `/api/seeks/:id/report`, `/api/anon/matches/:id/report` | Melden |
 | `GET /api/moderation/reports`; `POST …/:id` | Moderation, `{remove}` |
 | `GET /api/events`, `DELETE …/:id`; `POST /api/orgs/:id/events`; `GET /api/moderation/events`, `POST …/:id` | Veranstaltungen, Freigabe mit `{approve}` |
+| `POST /api/anon/listings` | Angebot oder Gesuch abgleichen |
+| `POST /api/food/recommend`; `GET`, `PUT`, `DELETE /api/orgs/:id/food`; `GET /api/moderation/food`, `POST …/:org` | Abnehmer für übriges Essen |
 | `GET /api/evaluation`, `POST …/feedback`; `POST /api/anon/matches/:id/rating`; `POST /api/moderation/level` | Auswertung und Anpassung |
 | `GET /api/dialogs`; `POST /api/anon/dialogs` | Dialog-Gesuche |
 | `POST /api/tickets` | Ticket für anonymes Schreiben |
