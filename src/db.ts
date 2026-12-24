@@ -119,6 +119,14 @@ CREATE TRIGGER IF NOT EXISTS seeks_ad AFTER DELETE ON seeks BEGIN
 -- Kennzeichnet Gesuche aus Gemeinschafts-Apps.
 CREATE TABLE IF NOT EXISTS dialog_seeks (seek_id TEXT PRIMARY KEY REFERENCES seeks(id) ON DELETE CASCADE);
 
+-- Einschaetzung der Spannungen zwischen Laendern (a < b); approved = 0 ist ein Entwurf fuer die Moderation.
+CREATE TABLE IF NOT EXISTS tensions (
+  a TEXT NOT NULL, b TEXT NOT NULL, approved INTEGER NOT NULL,
+  level INTEGER NOT NULL, summary TEXT NOT NULL, sources TEXT NOT NULL, day TEXT NOT NULL,
+  PRIMARY KEY (a, b, approved)
+);
+CREATE TABLE IF NOT EXISTS tension_runs (day TEXT PRIMARY KEY);
+
 -- Angebote und Gesuche der App "Weitergeben"; region = erste zwei Ziffern der Postleitzahl.
 CREATE TABLE IF NOT EXISTS listings (
   seek_id TEXT PRIMARY KEY REFERENCES seeks(id) ON DELETE CASCADE,
@@ -183,6 +191,9 @@ export function openDb(path: string) {
   if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
   db.exec(SCHEMA);
+  for (const c of ["home", "wish"])
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('dialog_seeks') WHERE name = ?").get(c))
+      db.exec(`ALTER TABLE dialog_seeks ADD COLUMN ${c} TEXT NOT NULL DEFAULT ''`);
   // Beim Abgleich ist ein Eintrag oft selbst der Gast eines Treffers. Der muss mit ihm verschwinden, egal wer ihn löscht.
   db.exec(`CREATE TRIGGER IF NOT EXISTS seeks_guest_del AFTER DELETE ON seeks BEGIN
     DELETE FROM matches WHERE guest_hash = old.key_hash; END`);

@@ -82,13 +82,22 @@ Neue Apps werden in `src/apps.ts` beschrieben und per Pull Request aufgenommen. 
 
 - **Begegnung & Vielfalt** bringt Menschen zusammen, die sich sonst selten begegnen, um Vorurteile abzubauen: gegen Antisemitismus, Rassismus und Queerfeindlichkeit.
 - **Queer verbunden** hilft LGBTQIA+ Personen, Anschluss zu finden und sich zu organisieren.
+- **Menschen statt Fronten** bringt Menschen verschiedener Länder ins Gespräch, mit Vorrang für Länder, zwischen denen es Spannungen gibt.
 
 Der Zweck steht offen in der App, und sie wirkt nur bei Nutzern, die sie selbst installieren. Weitere Gemeinschafts-Apps sind ein Eintrag in `src/apps.ts`.
 
 - **Veranstaltungen:** Organisationen mit öffentlichem Profil tragen sie ein. Sie erscheinen erst nach Freigabe durch ein Konto aus `MODERATORS`. Vor der Freigabe prüfen, ob die Organisation echt ist. Bei gefährdeten Gruppen genügt als Ort die Stadt.
 - **Gespräche:** Gesuche bestehen nur aus festen Themen. So veröffentlicht niemand ungewollt etwas über sich. Kontakt entsteht wie überall nur, wenn beide zustimmen.
-- **Kein Profiling:** Religion, Herkunft, sexuelle Orientierung und Geschlechtsidentität haben kein Datenfeld. Claude ist angewiesen, sie weder zu erschließen noch zu erfragen.
+- **Kein Profiling:** Religion, Herkunft, sexuelle Orientierung und Geschlechtsidentität haben kein Datenfeld. Ausnahme: In „Menschen statt Fronten“ wählt man selbst ein Land; es hängt nur am anonymen Schlüssel. Claude ist angewiesen, sie weder zu erschließen noch zu erfragen.
 - **Kein ungewolltes Outing:** Welche Apps jemand nutzt, steht nur im Browser. Die Kennung geht beim Chatten an Server und Claude API, der Server speichert sie nicht. Im Menü steht „Queer verbunden“ nur als „Verbunden“. Mitgliedschaften in Organisationen sind dagegen am Konto gespeichert.
+
+#### Menschen statt Fronten
+
+- **Abgleich:** Ein Gesuch nennt das eigene Land und auf Wunsch ein gesuchtes. Es wird sofort mit bis zu fünf passenden Gesuchen verbunden. Vorrang haben gegenseitige Wünsche, dann Spannungsgebiete, dann Gesuche mit bisher wenigen Kontakten. Schreiben können sich beide erst nach Zustimmung.
+- **Lagebewertung:** Claude wertet etwa alle 30 Tage (`TENSION_DAYS`) öffentliche Quellen aus und stuft höchstens 15 Länderpaare als angespannt, ernste Krise oder bewaffneten Konflikt ein. Sichtbar und wirksam wird das erst nach Freigabe durch die Moderation und verfällt nach 120 Tagen. Paare ohne wirklich aufgerufene Quelle werden verworfen.
+- **Keine Prozentwerte:** Sie täuschten eine Genauigkeit vor, die es bei Kriegen nicht gibt.
+- **Übersetzung:** Auf Knopfdruck übersetzt Claude einzelne Nachrichten. Der Server speichert die Übersetzung nicht.
+- **Gefahr:** In manchen Ländern wird Kontakt zu Bürgern eines verfeindeten Landes verfolgt. Die App warnt davor, schützt aber nicht: Der Betreiber kann Chats lesen, und der Abruf der Seite ist für Überwacher sichtbar. Vor einem Einsatz in solchen Ländern mit einer Organisation für digitale Sicherheit prüfen.
 
 #### Auswertung und Anpassung
 
@@ -97,7 +106,7 @@ Der Zweck steht offen in der App, und sie wirkt nur bei Nutzern, die sie selbst 
 - **Nachvollziehbar:** Stand und Änderungen sieht jeder in der App. Die Moderation kann die Stufe festhalten.
 - **Absichtlich nicht vorgesehen:** Wertungen je Veranstaltung oder Organisation, weil organisierte Negativstimmen sonst Angebote einer Minderheit verdrängen könnten, und das heimliche Messen von Einstellungen.
 
-**Grenze:** Das zeigt, ob Vorschläge passen und Gespräche gut laufen, nicht ob Antisemitismus, Rassismus oder Queerfeindlichkeit zurückgehen. Es antworten nur Freiwillige. Einen Wirkungsnachweis könnte nur eine begleitende Studie mit Einwilligung liefern.
+**Grenze:** Das zeigt, ob Vorschläge passen und Gespräche gut laufen, nicht ob Antisemitismus, Rassismus oder Queerfeindlichkeit zurückgehen, und erst recht nicht, ob Konflikte verhindert werden. Es antworten nur Freiwillige. Einen Wirkungsnachweis könnte nur eine begleitende Studie mit Einwilligung liefern.
 
 ### Weitergeben
 
@@ -144,6 +153,8 @@ Die Weboberfläche nutzt dieselbe API. Konto-Aufrufe senden `Authorization: Bear
 | `POST /api/food/recommend`; `GET`, `PUT`, `DELETE /api/orgs/:id/food`; `GET /api/moderation/food`, `POST …/:org` | Abnehmer für übriges Essen |
 | `GET /api/evaluation`, `POST …/feedback`; `POST /api/anon/matches/:id/rating`; `POST /api/moderation/level` | Auswertung und Anpassung |
 | `GET /api/dialogs`; `POST /api/anon/dialogs` | Dialog-Gesuche |
+| `GET /api/tensions`; `GET /api/moderation/tensions`, `POST …/assess`, `POST …/:a/:b` | Lagebewertung, Freigabe mit `{approve}` |
+| `POST /api/anon/matches/:id/translate` | Nachricht `{n, lang}` übersetzen |
 | `POST /api/tickets` | Ticket für anonymes Schreiben |
 | `POST /api/anon/entries`, `/seeks`, `/matches`; `DELETE …/:id` | Anonyme Beiträge, Gesuche, Treffer |
 | `GET /api/anon/matches`; `POST …/:id/decision`; `GET`, `POST …/:id/messages` | Treffer und Kontakt-Chat |
@@ -156,7 +167,9 @@ Die Weboberfläche nutzt dieselbe API. Konto-Aufrufe senden `Authorization: Bear
 - Altersgrenze, Beschwerdeweg und Fristen für Meldungen (Digital Services Act); Meldungen werden bisher nicht per E-Mail angekündigt.
 - Rollen in Organisationen und Prüfung ihrer Identität; derzeit darf jedes Mitglied alles, und jeder kann unter beliebigem Namen eine Organisation gründen.
 - Passwort-Rücksetzung; derzeit gibt es keine.
-- Ende-zu-Ende-Verschlüsselung der Kontakt-Chats.
+- Ende-zu-Ende-Verschlüsselung der Kontakt-Chats, für „Menschen statt Fronten“ unverzichtbar.
+- Oberfläche in weiteren Sprachen; derzeit gibt es sie nur auf Deutsch.
+- Schutz vor Anwerbung, Ausspähung und Propaganda durch staatliche Stellen.
 - Benachrichtigung außerhalb der geöffneten App (Push); derzeit fragt der Browser alle 10 Sekunden nach.
 
 ## Lizenz

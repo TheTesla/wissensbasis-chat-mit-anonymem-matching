@@ -431,13 +431,19 @@ function editSeek(s, after) {
     }) }, field("Thema", topic), field("Wen oder was suchst du?", text, "Keine Namen, Adressen oder Telefonnummern"), field("Anzeigename", name, "Sieht die andere Person erst nach einem Match"),
       h("div", { className: "row" }, h("button", { className: "primary" }, "Veröffentlichen"))));
 }
+const LANGS = ["de", "en", "ar", "zh", "fa", "fr", "he", "hi", "hy", "az", "id", "it", "ja", "ko", "pl", "pt", "ru", "es", "sr", "sq", "tr", "uk", "ur", "vi"];
 async function openTalk(m) {
   const key = keyOf(m), log = h("div", { className: "talk" }), input = h("input", { required: true, maxLength: 4000, placeholder: "Nachricht", "aria-label": "Nachricht" });
   store.data.opened = [...new Set([...store.data.opened, m.id])]; store.save(); m.unread = false; refreshSidebar();
+  const lang = h("select", { "aria-label": "Übersetzen in", onchange: () => { store.data.settings.lang = lang.value; store.save(); } }, LANGS.map((l) => h("option", { value: l, selected: l === (store.data.settings.lang || navigator.language.slice(0, 2)) }, new Intl.DisplayNames([l], { type: "language" }).of(l))));
   let last = 0, chain = Promise.resolve();
   const load = () => (chain = chain.catch(() => {}).then(async () => {
     for (const r of await anon(key, "GET", `/matches/${m.id}/messages?after=${last}`)) {
-      last = r.n; log.append(h("p", { className: r.mine ? "mine" : "", title: new Date(r.sent).toLocaleString("de") }, r.body)); log.scrollTop = log.scrollHeight;
+      last = r.n; const p = h("p", { className: r.mine ? "mine" : "", title: new Date(r.sent).toLocaleString("de") }, r.body); log.append(p);
+      if (!r.mine) p.append(h("button", { className: "link small", onclick: act(async (e) => {
+        const b = e.target; b.disabled = true;
+        try { const { text } = await anon(key, "POST", `/matches/${m.id}/translate`, { n: r.n, lang: lang.value }); b.replaceWith(h("span", { className: "translated" }, text)); } finally { b.disabled = false; }
+      }) }, "Übersetzen")); log.scrollTop = log.scrollHeight;
     }
   }));
   const rate = m.dialog && !store.data.rated.includes(m.id) && h("div", { className: "row" }, h("span", {}, "Wie ist euer Austausch?"), [["Bereichernd", "good"], ["Teils, teils", "mixed"], ["Nicht gut", "bad"]].map(([t, rating]) =>
@@ -447,7 +453,7 @@ async function openTalk(m) {
     }) }, t)));
   const d = dialog(`${m.other} · ${m.topic}`, log, h("form", { className: "row", onsubmit: act(async () => {
     await anon(key, "POST", `/matches/${m.id}/messages`, { body: input.value }); input.value = ""; await load(); input.focus();
-  }) }, input, h("button", { className: "primary" }, "Senden")), h("small", { className: "muted" }, "Der Betreiber kann diese Nachrichten technisch lesen. Gib persönliche Daten nur weiter, wenn du es möchtest."), rate || "",
+  }) }, input, h("button", { className: "primary" }, "Senden")), h("small", { className: "muted" }, "Der Betreiber kann diese Nachrichten technisch lesen. Gib persönliche Daten nur weiter, wenn du es möchtest. „Übersetzen“ sendet nur die gewählte Nachricht an Claude."), h("label", { className: "toggle" }, "Übersetzen in", lang), rate || "",
     h("div", { className: "row" }, reportButton((reason) => anon(key, "POST", `/matches/${m.id}/report`, { reason }), "Die Moderation sieht dann den Chatverlauf. ")));
   await load();
   const timer = setInterval(() => load().catch((e) => { if (e.status === 404) { clearInterval(timer); toast("Der Kontakt wurde beendet."); closeDialog(); } }), 3000);
@@ -548,6 +554,11 @@ async function finishConnect() {
 }
 
 // ---------- Gemeinschafts-Apps ----------
+const region = new Intl.DisplayNames("de", { type: "region" });
+const countrySelect = (name, codes, value, empty) => h("select", { name, "aria-label": name === "home" ? "Mein Land" : "Gesuchtes Land" }, h("option", { value: "" }, empty),
+  codes.map((c) => [c, region.of(c)]).sort((a, b) => a[1].localeCompare(b[1], "de")).map(([c, n]) => h("option", { value: c, selected: c === value }, n)));
+const tensionInfo = (t) => h("div", {}, h("p", {}, h("strong", {}, t.names.join(" und ")), " ", h("span", { className: "badge" }, t.label)), h("p", {}, t.summary),
+  h("small", {}, `Stand ${t.day}. Quellen: `, t.sources.map((u, i) => [i ? ", " : "", h("a", { href: u, target: "_blank", rel: "noopener noreferrer" }, new URL(u).hostname)])));
 const communities = () => catalog.filter((a) => a.kind === "events");
 const appName = (id) => catalog.find((a) => a.id === id)?.name ?? "Begegnung";
 const eventInfo = (e) => [h("h4", {}, e.title), h("p", { className: "muted" }, `${new Date(`${e.day}T${e.time}`).toLocaleString("de", { dateStyle: "full", timeStyle: "short" })} · ${e.place}`),
@@ -555,13 +566,16 @@ const eventInfo = (e) => [h("h4", {}, e.title), h("p", { className: "muted" }, `
     e.url && [" · ", h("a", { href: e.url, target: "_blank", rel: "noopener noreferrer" }, "Mehr erfahren")])];
 async function viewEvents(root, id) {
   const app = catalog.find((a) => a.id === id);
-  const evalBox = h("div"), events = h("div", { className: "list" }), dialogs = h("div", { className: "list" }), form = h("div");
+  const lage = h("div"), evalBox = h("div"), events = h("div", { className: "list" }), dialogs = h("div", { className: "list" }), form = h("div");
   root.append(h("div", {}, h("h1", {}, app.name), h("p", { className: "muted" }, app.tagline), app.note && h("p", { className: "notice" }, app.note),
-    h("h2", {}, "Veranstaltungen"), events, h("h2", {}, app.seek.heading),
+    h("h2", {}, "Veranstaltungen"), events, h("h2", {}, app.seek.heading), lage,
     h("p", { className: "muted" }, `${app.seek.intro} Alles ist anonym, und gechattet wird erst, wenn beide zustimmen. Was du über dich erzählst, entscheidest du dort.`), dialogs, form,
     app.organize && [h("h2", {}, "Tut euch zusammen"), h("div", { className: "item" }, h("p", {}, app.organize), h("button", { className: "primary", onclick: () => go("orgs") }, "Gruppe gründen oder beitreten"))], h("h2", {}, "Wie gut wirkt das?"), evalBox));
   try {
-    const [{ events: rows, mine }, { dialogs: open }, ev] = await Promise.all([api("GET", `/events?app=${id}`), api("GET", `/dialogs?app=${id}`), api("GET", `/evaluation?app=${id}`)]);
+    const [{ events: rows, mine }, { dialogs: open }, ev, world] = await Promise.all([api("GET", `/events?app=${id}`), api("GET", `/dialogs?app=${id}`), api("GET", `/evaluation?app=${id}`), app.borders && api("GET", "/tensions")]);
+    const home = store.data.settings.home;
+    if (world?.tensions.length) lage.replaceChildren(h("details", { className: "item" }, h("summary", {}, "Wo Austausch gerade besonders wichtig ist"),
+      h("p", { className: "muted" }, "Claude hat öffentliche Quellen ausgewertet, die Moderation hat jede Einstufung geprüft. Es sind Einschätzungen, keine Vorhersagen, und sie gelten Regierungen, nicht Menschen. Der Abgleich gibt diesen Ländern Vorrang."), world.tensions.map(tensionInfo)));
     evalBox.replaceChildren(evaluationInfo(ev, id));
     const own = new Set(mine.map((e) => e.id)), pending = mine.filter((e) => !e.approved);
     const all = [...pending, ...rows];
@@ -569,7 +583,9 @@ async function viewEvents(root, id) {
       (own.has(e.id) || me.moderator) && h("button", { className: "danger", onclick: act(async () => { if (confirm(`„${e.title}“ löschen?`)) { await api("DELETE", `/events/${e.id}`); render(); } }) }, "Löschen")))
       : [h("p", { className: "muted" }, "Noch keine Veranstaltungen. Organisationen mit öffentlichem Profil können welche eintragen.")]));
     const known = (id) => store.data.seenSeeks.includes(id) || store.data.keyring.some((k) => k.id === id);
-    const free = open.filter((d) => !known(d.id));
+    // Sortiert wird hier im Browser, damit der Server das eigene Land nicht mit dem Konto in Verbindung bringt.
+    const weight = (d) => (d.wish && d.wish === home ? 10 : 0) + (world?.tensions.find((t) => [t.a, t.b].includes(home) && [t.a, t.b].includes(d.home))?.level ?? 0);
+    const free = open.filter((d) => !known(d.id) && (!app.borders || !home || (d.home !== home && (!d.wish || d.wish === home)))).sort((a, b) => weight(b) - weight(a)).slice(0, 30);
     dialogs.replaceChildren(...(free.length ? free.map((d) => h("div", { className: "item" }, h("strong", {}, d.title), h("div", { className: "row" },
       h("button", { className: "primary", onclick: act(async () => {
         const key = store.newKey(), { id } = await anon(key, "POST", "/matches", { seek_id: d.id, ticket: d.ticket, alias: alias() });
@@ -579,10 +595,17 @@ async function viewEvents(root, id) {
     form.replaceChildren(h("form", { className: "card", onsubmit: act(async (e) => {
       const chosen = new FormData(e.target).getAll("topic");
       if (!chosen.length) throw new Error("Bitte mindestens ein Thema wählen.");
-      await anonCreate("/dialogs", { app: id, topics: chosen, alias: alias() }, "seek", `${app.name}: ${chosen.join(", ")}`); toast("Gesuch veröffentlicht. Du findest es unter „Kontakte“."); render();
-    }) }, h("h4", {}, "Selbst ein Gesuch aufgeben"), h("p", {}, "Worüber möchtest du dich austauschen?"),
+      const f = new FormData(e.target), from = f.get("home"), wish = f.get("wish") ?? "";
+      if (app.borders && (!from || from === wish)) throw new Error("Bitte dein Land und ein anderes Land wählen.");
+      if (app.borders) { store.data.settings.home = from; store.save(); }
+      await anonCreate("/dialogs", { app: id, topics: chosen, alias: alias(), ...(app.borders && { home: from, wish }) }, "seek", app.borders ? `${region.of(from)} sucht ${wish ? region.of(wish) : "andere Länder"}: ${chosen.join(", ")}` : `${app.name}: ${chosen.join(", ")}`);
+      const before = matches.length;
+      if (app.borders) await poll();
+      toast(matches.length > before ? "Gesuch veröffentlicht. Es gibt schon passende Gesuche, sieh unter „Kontakte“ nach." : "Gesuch veröffentlicht. Du findest es unter „Kontakte“."); render();
+    }) }, h("h4", {}, "Selbst ein Gesuch aufgeben"),
+      app.borders && [field("Mein Land", countrySelect("home", world.countries, home, "Bitte wählen")), field("Ich möchte Menschen kennenlernen aus", countrySelect("wish", world.countries, "", "allen anderen Ländern"), "Passende Gesuche werden automatisch verbunden. Ihr erfahrt es beide und entscheidet dann.")], h("p", {}, "Worüber möchtest du dich austauschen?"),
       h("div", { className: "row" }, app.topics.map((t) => h("label", { className: "toggle" }, h("input", { type: "checkbox", name: "topic", value: t }), t))),
-      h("div", { className: "row" }, h("button", { className: "primary" }, "Gesuch aufgeben")), h("small", { className: "muted" }, "Veröffentlicht werden nur die Themen, keine Angaben zu dir.")));
+      h("div", { className: "row" }, h("button", { className: "primary" }, "Gesuch aufgeben")), h("small", { className: "muted" }, app.borders ? "Veröffentlicht werden nur Länder und Themen, sonst keine Angaben zu dir." : "Veröffentlicht werden nur die Themen, keine Angaben zu dir.")));
   } catch (e) { toast(e.message); }
 }
 function evaluationInfo(ev, app) {
@@ -758,10 +781,14 @@ const reportButton = (submit, hint = "") => h("button", { onclick: act(async () 
   if (reason) { await submit(reason); toast("Danke, die Meldung ist eingegangen."); }
 }) }, "Melden");
 async function viewReports(root) {
-  const list = h("div", { className: "list" }), queue = h("div", { className: "list" }), takers = h("div", { className: "list" }), kinds = { entry: "Öffentlicher Eintrag", seek: "Kontaktgesuch", match: "Kontakt-Chat" };
-  root.append(h("header", {}, h("h1", {}, "Moderation")), h("p", { className: "muted" }, "Wer gemeldet hat, wird nicht gespeichert."), h("h2", {}, "Meldungen"), list, h("h2", {}, "Veranstaltungen zur Freigabe"), queue, h("h2", {}, "Essens-Abnehmer zur Freigabe"), takers);
+  const list = h("div", { className: "list" }), queue = h("div", { className: "list" }), takers = h("div", { className: "list" }), lage = h("div", { className: "list" }), kinds = { entry: "Öffentlicher Eintrag", seek: "Kontaktgesuch", match: "Kontakt-Chat" };
+  root.append(h("header", {}, h("h1", {}, "Moderation")), h("p", { className: "muted" }, "Wer gemeldet hat, wird nicht gespeichert."), h("h2", {}, "Meldungen"), list, h("h2", {}, "Veranstaltungen zur Freigabe"), queue, h("h2", {}, "Essens-Abnehmer zur Freigabe"), takers, h("h2", {}, "Lagebewertung zur Freigabe"), lage);
   try {
-    const [rows, events, food] = await Promise.all([api("GET", "/moderation/reports"), api("GET", "/moderation/events"), api("GET", "/moderation/food")]);
+    const [rows, events, food, world] = await Promise.all([api("GET", "/moderation/reports"), api("GET", "/moderation/events"), api("GET", "/moderation/food"), api("GET", "/moderation/tensions")]);
+    const judgeTension = (t, approve) => act(async () => { await api("POST", `/moderation/tensions/${t.a}/${t.b}`, { approve }); render(); });
+    lage.replaceChildren(...world.drafts.map((t) => h("div", { className: "item" }, tensionInfo(t), h("div", { className: "row" }, h("button", { className: "primary", onclick: judgeTension(t, true) }, "Freigeben"), h("button", { className: "danger", onclick: judgeTension(t, false) }, "Ablehnen")))),
+      h("p", { className: "muted" }, world.running ? "Claude recherchiert gerade. Das kann einige Minuten dauern." : "Prüfe vor der Freigabe die Quellen und ob der Text neutral ist."),
+      h("div", { className: "row" }, h("button", { disabled: world.running, onclick: act(async () => { await api("POST", "/moderation/tensions/assess"); toast("Recherche gestartet"); render(); }) }, "Lage neu bewerten")));
     const judgeTaker = (t, approve) => act(async () => { if (!approve && !confirm(`„${t.org}“ ablehnen?`)) return; await api("POST", `/moderation/food/${t.org_id}`, { approve }); render(); });
     takers.replaceChildren(...(food.length ? food.map((t) => h("div", { className: "item" }, h("strong", {}, t.org), h("p", {}, `${t.group} · Region ${t.region} · bis ${t.portions} Portionen · ${t.contact}`), t.note && h("p", {}, t.note),
       h("div", { className: "row" }, h("button", { className: "primary", onclick: judgeTaker(t, true) }, "Freigeben"), h("button", { className: "danger", onclick: judgeTaker(t, false) }, "Ablehnen")))) : [h("p", { className: "muted" }, "Nichts zu prüfen.")]));

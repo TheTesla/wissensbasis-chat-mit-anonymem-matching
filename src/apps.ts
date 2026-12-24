@@ -27,6 +27,8 @@ export type EventsApp = Base & {
   topics: string[];
   seek: { heading: string; intro: string; body: string };
   note?: string;
+  /** Gesuche nennen freiwillig das eigene Land und werden über Grenzen hinweg abgeglichen (peace.ts). */
+  borders?: boolean;
   /** Ermutigung, selbst eine Gruppe zu gründen. */
   organize?: string;
   prompt: string;
@@ -120,6 +122,18 @@ export const APPS: App[] = [{
   note: "Ab 18 Jahren. Wem du was über dich erzählst, entscheidest du. Trefft euch beim ersten Mal an einem öffentlichen Ort und gebt Namen, Adresse und Arbeitgeber nicht vorschnell weiter. An einem gemeinsam genutzten Gerät können andere sehen, dass diese App installiert ist.",
   organize: "Gemeinsam seid ihr sichtbarer: Gründet eine Gruppe, ladet andere mit einem Code ein, sammelt Wissen im gemeinsamen Wiki und tragt Treffen ein. Die Mitgliedschaft ist an eurem Konto gespeichert, ein Benutzername ohne Klarnamen ist deshalb sinnvoll.",
   prompt: "Sie hilft LGBTQIA+ Personen, sich zu vernetzen und zu organisieren. Sucht der Nutzer Anschluss, möchte er etwas bewegen oder spricht er selbst queere Themen an, ermutige ihn freundlich: zu einer Veranstaltung, einem anonymen Gesuch in der App oder dazu, unter „Organisationen“ eine eigene Gruppe zu gründen. Auch Verbündete nutzen die App, schließe also nie aus ihr auf den Nutzer. Dränge nie zu einem Coming-out oder dazu, sich jemandem zu zeigen; ob das sicher ist, kann nur er beurteilen.",
+}, {
+  kind: "events", id: "frieden", name: "Menschen statt Fronten", nav: "Grenzenlos", borders: true,
+  tagline: "Bringt Menschen aus verschiedenen Ländern ins Gespräch, besonders dort, wo Regierungen verfeindet sind. Wer sich kennt, lässt sich schwerer gegeneinander aufhetzen.",
+  permissions: ["Claude darf im Chat passende Veranstaltungen und Gesuche vorschlagen", "Dein Gesuch nennt anonym das Land, das du selbst auswählst, und wird automatisch mit Gesuchen aus anderen Ländern abgeglichen", "Auf Knopfdruck übersetzt Claude eine Nachricht; nur dann geht sie an die Claude API", "Claude vermutet nie, woher du kommst oder wie du politisch denkst"],
+  topics: ["Alltag und Familie", "Arbeit und Beruf", "Musik und Film", "Essen und Kochen", "Sport", "Sprachen lernen", "Handwerk und Technik", "Natur und Reisen", "Frieden und Zukunft"],
+  seek: {
+    heading: "Menschen aus anderen Ländern", body: "Möchte Menschen aus anderen Ländern kennenlernen und sich austauschen.",
+    intro: "Hier suchen Menschen den Austausch über Landesgrenzen.",
+  },
+  note: "In manchen Ländern kann der Kontakt zu Menschen aus einem verfeindeten Land verfolgt werden, und Internetverkehr wird überwacht. Diese App kann dich davor nicht schützen. Informiere dich vorher und lass es im Zweifel. Schreib nichts über Militär, Standorte, deinen vollen Namen oder deinen Arbeitgeber, schick kein Geld, und melde, wer danach fragt.",
+  organize: "Ihr wollt mehr als einzelne Gespräche? Gründet eine Gruppe, etwa für eine Städtepartnerschaft, einen Austausch unter Kollegen oder einen Sprachtreff, und tragt Veranstaltungen ein.",
+  prompt: "Sie bringt Menschen verfeindeter oder einander fremder Länder ins Gespräch. Anlässe sind Gespräche über Krieg und Frieden, andere Länder, Reisen oder Sprachen. Nimm Angst und Trauer ernst, bevor du etwas vorschlägst, und dränge niemanden, der unter einem Krieg leidet, zum Austausch mit der anderen Seite. Bleib zwischen Bevölkerungen unparteiisch, ohne belegte Tatsachen zu verwischen. Könnte ein Kontakt für den Nutzer in seinem Land gefährlich sein, sag das zuerst. Versprich nicht, dass solche Gespräche Kriege verhindern.",
 }, {
   kind: "reuse", id: "weitergeben", name: "Weitergeben", nav: "Inventar",
   tagline: "Führt nebenbei Buch, was du hast, abgeben möchtest oder suchst, und bringt es mit anderen zusammen. Findet auch rechtzeitig Abnehmer für übriges Essen von Veranstaltungen.",

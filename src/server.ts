@@ -7,7 +7,8 @@ import { ENTRY_COLS, EVENTS, VISIBLE, getEntry, openDb, searchEntries, upcomingE
 import { APPS, AppError, COMMUNITIES, findApp } from "./apps.ts";
 import { rateDialog, rateSuggestion, report as evaluation, setLevel } from "./evaluation.ts";
 import { TAKER_GROUPS, addListing, purgeListings, recommendTakers } from "./reuse.ts";
-import { anonymize, chat, claudeError } from "./claude.ts";
+import { COUNTRIES, borderTitle, judgeTension, linkBorders, tensions } from "./peace.ts";
+import { anonymize, assessTensions, chat, claudeError, translate } from "./claude.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -28,6 +29,7 @@ const EntryIn = z.object({
 const Alias = text(40);
 const Region = z.string().regex(/^\d{2}$/);
 const Surplus = z.object({ region: Region, day: z.iso.date(), portions: z.int().min(1).max(10_000), cooling: z.boolean() });
+const Country = z.enum(COUNTRIES);
 const AppId = z.enum(COMMUNITIES.map((a) => a.id));
 
 export function createApp(dbPath: string) {
@@ -142,14 +144,17 @@ export function createApp(dbPath: string) {
     res.status(201).json({ id });
   });
   anon.post("/dialogs", (req, res) => {
-    const b = z.object({ app: AppId, topics: z.array(z.string()).min(1).max(20), alias: Alias }).parse(req.body);
+    const b = z.object({ app: AppId, topics: z.array(z.string()).min(1).max(20), alias: Alias, home: Country.optional(), wish: Country.or(z.literal("")).default("") }).parse(req.body);
     const community = COMMUNITIES.find((a) => a.id === b.app)!;
     if (!b.topics.every((t) => community.topics.includes(t))) throw new HttpError(400, "Bitte nur Themen aus der Auswahl verwenden.");
+    const home = community.borders ? b.home : "", wish = community.borders ? b.wish : "";
+    if (home === undefined || (home && home === wish)) throw new HttpError(400, "Bitte dein Land und ein anderes Land wählen.");
     redeemTicket(req.body.ticket, "publish");
     const id = randomUUID(), topics = community.topics.filter((t) => b.topics.includes(t)).join(", ");
     db.prepare("INSERT INTO seeks (id, key_hash, alias, title, body) VALUES (?, ?, ?, ?, ?)")
-      .run(id, res.locals.key, b.alias, `${community.name}: ${topics}`, community.seek.body);
-    db.prepare("INSERT INTO dialog_seeks (seek_id, app) VALUES (?, ?)").run(id, b.app);
+      .run(id, res.locals.key, b.alias, home ? borderTitle(home, wish, topics) : `${community.name}: ${topics}`, community.seek.body);
+    db.prepare("INSERT INTO dialog_seeks (seek_id, app, home, wish) VALUES (?, ?, ?, ?)").run(id, b.app, home, wish);
+    if (home) linkBorders(db, { app: b.app, keyHash: res.locals.key, alias: b.alias, home, wish });
     res.status(201).json({ id });
   });
   anon.post("/listings", (req, res) => {
@@ -173,7 +178,7 @@ export function createApp(dbPath: string) {
   const MATCH = `SELECT m.*, s.key_hash, s.alias, s.title AS topic,
     EXISTS (SELECT 1 FROM dialog_seeks d WHERE d.seek_id = s.id) AS dialog,
     (SELECT l.kind FROM listings l WHERE l.seek_id = s.id) AS listing,
-    (SELECT g.title FROM seeks g JOIN listings l ON l.seek_id = g.id WHERE g.key_hash = m.guest_hash) AS counterpart FROM matches m JOIN seeks s ON s.id = m.seek_id`;
+    (SELECT g.title FROM seeks g WHERE g.key_hash = m.guest_hash) AS counterpart FROM matches m JOIN seeks s ON s.id = m.seek_id`;
   const view = (m: Match, key: string) => {
     const seeker = m.key_hash === key;
     const matched = m.seeker_ok === 1 && m.guest_ok === 1;
@@ -230,6 +235,15 @@ export function createApp(dbPath: string) {
     const rows = db.prepare("SELECT n, from_seeker, body, sent FROM messages WHERE match_id = ? AND n > ? ORDER BY n LIMIT 500")
       .all(m.id, Number(req.query.after) || 0) as { n: number; from_seeker: number; body: string; sent: number }[];
     res.json(rows.map((r) => ({ n: r.n, mine: Boolean(r.from_seeker) === seeker, body: r.body, sent: r.sent })));
+  });
+  anon.post("/matches/:id/translate", async (req, res) => {
+    const b = z.object({ n: z.int(), lang: z.string().regex(/^[a-z]{2,3}$/) }).parse(req.body);
+    const m = openMatch(req.params.id, res.locals.key);
+    const row = db.prepare("SELECT body FROM messages WHERE match_id = ? AND n = ?").get(m.id, b.n);
+    if (!row) throw new HttpError(404, "Die Nachricht ist nicht mehr vorhanden.");
+    limit(`translate:${res.locals.key}`, 100, DAY);
+    try { res.json({ text: await translate(row.body as string, b.lang) }); }
+    catch (e) { logClaude(e); throw new HttpError(502, claudeError(e)); }
   });
   anon.post("/matches/:id/messages", (req, res) => {
     const { body } = z.object({ body: text(4000) }).parse(req.body);
@@ -474,8 +488,31 @@ export function createApp(dbPath: string) {
   });
   // Offene Dialog-Gesuche mit je einem Ticket, um anonym Interesse zu melden.
   app.get("/api/dialogs", (req, res) => {
-    const rows = db.prepare("SELECT s.id, s.title FROM seeks s JOIN dialog_seeks d ON d.seek_id = s.id WHERE d.app = ? ORDER BY random() LIMIT 30").all(AppId.parse(req.query.app));
-    res.json({ dialogs: rows.map((s) => ({ ...s, ticket: issueTicket(`contact:${s.id}`) })) });
+    const rows = db.prepare("SELECT s.id, s.title, d.home, d.wish FROM seeks s JOIN dialog_seeks d ON d.seek_id = s.id WHERE d.app = ? ORDER BY random() LIMIT 200").all(AppId.parse(req.query.app));
+    res.json({ dialogs: rows.map(({ home, wish, ...s }) => ({ ...s, ...(home && { home, wish }), ticket: issueTicket(`contact:${s.id}`) })) });
+  });
+
+  // ---------- Grenzenlos ----------
+  const tensionDays = Number(process.env.TENSION_DAYS || 30);
+  let assessing = false, retryAfter = 0;
+  async function runAssessment() {
+    if (assessing) return;
+    assessing = true; retryAfter = Date.now() + DAY;
+    try { await assessTensions(db); db.prepare("INSERT OR IGNORE INTO tension_runs VALUES (date('now'))").run(); }
+    catch (e) { logClaude(e); }
+    finally { assessing = false; }
+  }
+  app.get("/api/tensions", (_req, res) => {
+    res.json({ countries: COUNTRIES, tensions: tensions(db, true) });
+    // Erneuert sich von selbst, aber nur solange jemand die App nutzt; nach einem Fehler frühestens am nächsten Tag.
+    if (tensionDays && Date.now() > retryAfter && !db.prepare("SELECT 1 FROM tension_runs WHERE day > date('now', ?)").get(`-${tensionDays} days`)) void runAssessment();
+  });
+  app.get("/api/moderation/tensions", (_req, res) => { res.json({ running: assessing, drafts: tensions(db, false) }); });
+  app.post("/api/moderation/tensions/assess", (_req, res) => { void runAssessment(); res.status(202).json({ running: true }); });
+  app.post("/api/moderation/tensions/:a/:b", (req, res) => {
+    const { approve } = z.object({ approve: z.boolean() }).parse(req.body);
+    if (!judgeTension(db, req.params.a, req.params.b, approve)) throw new HttpError(404, "Der Entwurf ist nicht mehr vorhanden.");
+    res.status(204).end();
   });
 
   // ---------- Weitergeben ----------

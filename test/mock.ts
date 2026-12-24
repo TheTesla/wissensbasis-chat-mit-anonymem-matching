@@ -8,6 +8,12 @@ const text = (t: string) => ({ blocks: [{ type: "text", text: t }], stop: "end_t
 const call = (name: string, input: unknown) => ({ blocks: [{ type: "tool_use", id: `toolu_${Math.random().toString(36).slice(2)}`, name, input }], stop: "tool_use" });
 
 function answer(b: Body) {
+  if (b.tools?.some((t) => t.name === "web_search") && b.system.includes("Länderpaaren")) {
+    const url = "https://example.org/lage", p = (a: string, c: string, level: number, sources = [url]) => ({ a, b: c, level, summary: "Demo-Einschätzung (simuliert).", sources });
+    return { stop: "end_turn", blocks: [
+      { type: "web_search_tool_result", tool_use_id: "srvtoolu_2", content: [{ type: "web_search_result", url, title: "Lage", encrypted_content: "x", page_age: null }] },
+      { type: "text", text: JSON.stringify({ pairs: [p("TV", "NR", 3), p("TV", "FJ", 1, ["https://erfunden.example/"]), p("TV", "ZZ", 1)] }) }] };
+  }
   if (b.tools?.some((t) => t.name === "web_search")) {
     const update = (b.messages[0].content as string).includes("bereits diesen Artikel");
     const url = "https://example.org/drucker";
@@ -18,6 +24,7 @@ function answer(b: Body) {
         body: update ? "Demo-Artikel, geprüft." : "Demo-Artikel, erfundener Inhalt.", valid_days: 30,
         sources: [{ title: "Beispiel", url }, { title: "Erfunden", url: "https://erfunden.example/" }] }) }] };
   }
+  if (b.system.startsWith("Übersetze")) return text(`Übersetzt: ${JSON.parse(b.messages[0].content as string).message}`);
   if (!b.stream) {
     const { title, body } = JSON.parse(b.messages[0].content as string);
     return text(JSON.stringify({ title, body: body.replace(/\b(in|aus) [A-ZÄÖÜ]\p{L}+/gu, "$1 einer Stadt"), removed: ["Ortsangaben"], risks: [] }));

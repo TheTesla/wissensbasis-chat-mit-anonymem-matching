@@ -388,6 +388,39 @@ test("Interesse an übrigem Essen: für alle, Angewiesene zuerst, ohne es zu ver
   assert.equal((await anon(keys[21], "GET", "/matches")).body.length, 1, "Angewiesene werden zuerst berücksichtigt");
 });
 
+test("Menschen statt Fronten: Abgleich über Grenzen, geprüfte Lage, Übersetzung", async () => {
+  const token = (await call("POST", "/login", {}, { name: "Mona", password: "sehr-geheim-123" })).body.token;
+  const mod = (m: string, p: string, b?: unknown) => call(m, p, { authorization: `Bearer ${token}` }, b);
+  const u = await user("yara");
+  const seek = async (home: string | undefined, wish = "") => { const k = key(); return { k, status: (await anon(k, "POST", "/dialogs", { app: "frieden", ticket: await ticket(u), topics: ["Sport"], alias: "X", home, wish })).status }; };
+  const of = async (k: string) => (await anon(k, "GET", "/matches")).body;
+  assert.equal((await seek(undefined)).status, 400); assert.equal((await seek("NR", "NR")).status, 400);
+
+  assert.equal((await u("GET", "/tensions")).body.tensions.length, 0);
+  for (let i = 0; i < 50 && !(await mod("GET", "/moderation/tensions")).body.drafts.length; i++) await new Promise((r) => setTimeout(r, 20));
+  const { drafts } = (await mod("GET", "/moderation/tensions")).body;
+  assert.deepEqual(drafts.map((d: { a: string; b: string }) => d.a + d.b), ["NRTV"], "ohne echte Quelle oder gültiges Land verworfen");
+  assert.equal((await u("GET", "/tensions")).body.tensions.length, 0, "Entwurf nicht öffentlich"); assert.equal((await u("POST", "/moderation/tensions/NR/TV", { approve: true })).status, 403);
+  assert.equal((await mod("POST", "/moderation/tensions/NR/TV", { approve: true })).status, 204);
+  assert.equal((await u("GET", "/tensions")).body.tensions[0].label, "bewaffneter Konflikt");
+
+  const others = []; for (const c of ["FJ", "WS", "TO", "VU", "KI", "NR"]) others.push(await seek(c));
+  const closed = await seek("PW", "FJ"), same = await seek("TV", "FM");
+  const before = (await of(others[5].k)).length;
+  const me = await seek("TV");
+  assert.equal((await of(me.k)).length, 5, "begrenzt"); assert.equal((await of(others[5].k)).length, before + 1, "Spannungsgebiet hat Vorrang");
+  assert.ok(!(await of(closed.k)).some((m: { topic: string }) => m.topic.startsWith("Tuvalu"))); assert.equal((await of(same.k)).length, 0);
+  const m = (await of(me.k)).find((x: { topic: string }) => x.topic.startsWith("Nauru"));
+  assert.equal((await of(others[5].k)).find((x: { id: string }) => x.id === m.id).topic, "Tuvalu sucht andere Länder: Sport", "beide sehen das Gesuch der anderen Seite");
+  const tr = (k: string, n: number) => anon(k, "POST", `/matches/${m.id}/translate`, { n, lang: "uk" });
+  assert.equal((await tr(me.k, 1)).status, 403, "erst nach Match");
+  for (const k of [me.k, others[5].k]) await anon(k, "POST", `/matches/${m.id}/decision`, { ok: true });
+  await anon(others[5].k, "POST", `/matches/${m.id}/messages`, { body: "Hallo" });
+  const n = (await anon(me.k, "GET", `/matches/${m.id}/messages`)).body[0].n;
+  assert.equal((await tr(me.k, n)).body.text, "Übersetzt: Hallo"); assert.match(mock.requests.at(-1)!.system, /Ukrainisch/);
+  assert.equal((await tr(key(), n)).status, 404, "nur für Beteiligte");
+});
+
 test("Ältere Datenbank wird ergänzt", async () => {
   const { openDb } = await import("../src/db.ts"), { DatabaseSync } = await import("node:sqlite");
   const { mkdtempSync, rmSync } = await import("node:fs"), { tmpdir } = await import("node:os"), { join } = await import("node:path");
