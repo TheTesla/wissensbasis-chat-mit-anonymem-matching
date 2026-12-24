@@ -47,3 +47,5 @@ dialog { width: min(680px, calc(100vw - 2rem)); max-height: 90dvh; border: 1px s
 @media (max-width: 760px) {
   #app:has(aside) { grid-template-columns: minmax(0, 1fr); } aside { position: fixed; inset: 0 25% 0 0; z-index: 5; display: none; box-shadow: 0 0 0 100vmax #0a141a80; } #app.menu aside { display: flex; } #main { display: flex; flex-direction: column; } .burger { display: block; align-self: start; margin: .4rem; } #view { width: 100%; padding: .4rem 1rem 1rem; } #view.chat { flex: 1; min-height: 0; height: auto; } form.row { flex-wrap: wrap; } }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+.source { padding: .6rem .4rem 0; } .login .source { display: block; margin-top: 2rem; } .item ul { margin: .3rem 0 .6rem; padding-left: 1.2rem; font-size: .92rem; } .card textarea { margin-bottom: .2rem; } .card textarea:disabled { opacity: .7; } .card .row { margin-top: .6rem; }
+.excerpt { white-space: pre-wrap; max-height: 14rem; overflow-y: auto; background: var(--tint); border-radius: 8px; padding: .7rem; font: inherit; font-size: .92rem; }

@@ -4,6 +4,7 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { ENTRY_COLS, VISIBLE, getEntry, openDb, searchEntries, type Entry, type Seek } from "./db.ts";
+import { APPS, AppError, findApp } from "./apps.ts";
 import { anonymize, chat, claudeError } from "./claude.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -27,6 +28,10 @@ const Alias = text(40);
 export function createApp(dbPath: string) {
   const db = openDb(dbPath);
   const app = express();
+  const moderators = (process.env.MODERATORS || "").toLowerCase().split(",").map((s) => s.trim()).filter(Boolean);
+  const Reason = z.object({ reason: text(500) });
+  const report = (kind: "entry" | "seek" | "match", ref: string, reason: string, title: string, excerpt: string) =>
+    db.prepare("INSERT INTO reports VALUES (?, ?, ?, ?, ?, ?, ?)").run(randomUUID(), kind, ref, reason, title, excerpt.slice(0, 20_000), today());
   const researchLimit = Number(process.env.RESEARCH_DAILY_LIMIT || 20);
   const dailyLimit = Number(process.env.DAILY_LIMIT || 100);
   // Bewusst nur im Speicher: Weder Tickets noch Zähler sollen später Konten und Schlüssel verknüpfen lassen.
@@ -68,6 +73,7 @@ export function createApp(dbPath: string) {
     next();
   });
   app.use(express.static(root + "public"));
+  app.get("/apps/:id/callback", (_q, r) => r.sendFile(root + "public/index.html"));
   app.get("/vendor/marked.js", (_q, r) => r.sendFile(root + "node_modules/marked/lib/marked.esm.js"));
   app.get("/vendor/purify.js", (_q, r) => r.sendFile(root + "node_modules/dompurify/dist/purify.es.mjs"));
   app.use("/api", express.json({ limit: "2mb" }), (_q, r, next) => { r.set("Cache-Control", "no-store"); next(); });
@@ -203,6 +209,17 @@ export function createApp(dbPath: string) {
     res.status(201).end();
   });
 
+  // Meldet einen Kontakt-Chat. Erst dadurch bekommt die Moderation den Verlauf zu sehen.
+  anon.post("/matches/:id/report", (req, res) => {
+    const { reason } = Reason.parse(req.body);
+    limit(`report:${res.locals.key}`, 5, DAY);
+    const m = ownMatch(req.params.id, res.locals.key);
+    const reporter = m.key_hash === res.locals.key ? 1 : 0;
+    const log = db.prepare("SELECT from_seeker, body FROM (SELECT * FROM messages WHERE match_id = ? ORDER BY n DESC LIMIT 50) ORDER BY n").all(m.id);
+    report("match", m.id, reason, m.topic, log.map((r) => `${r.from_seeker === reporter ? "Meldende Person" : "Gemeldete Person"}: ${r.body}`).join("\n"));
+    res.status(201).end();
+  });
+
   // ---------- Ab hier nur mit Konto ----------
   app.use("/api", (req, res, next) => {
     const token = req.get("authorization")?.replace(/^Bearer /, "") ?? "";
@@ -224,9 +241,11 @@ export function createApp(dbPath: string) {
     if (Number(r!.n) > dailyLimit) throw new HttpError(429, "Dein Tageskontingent ist aufgebraucht.");
   };
 
+  const isModerator = (user: string) =>
+    moderators.includes(String(db.prepare("SELECT name FROM users WHERE id = ?").get(user)?.name).toLowerCase());
   app.get("/api/me", (_req, res) => {
     const u = db.prepare("SELECT id, name FROM users WHERE id = ?").get(res.locals.user);
-    res.json({ ...u, orgs: orgsOf(res.locals.user) });
+    res.json({ ...u, orgs: orgsOf(res.locals.user), moderator: isModerator(res.locals.user) });
   });
   app.post("/api/logout", (_req, res) => {
     db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(res.locals.session);
@@ -329,6 +348,68 @@ export function createApp(dbPath: string) {
     res.status(204).end();
   });
 
+  // ---------- Melden und Moderation ----------
+  app.post("/api/entries/:id/report", (req, res) => {
+    const { reason } = Reason.parse(req.body);
+    const e = visible(res.locals.user, req.params.id);
+    if (e.scope !== "public") throw new HttpError(400, "Melden lassen sich nur öffentliche Einträge.");
+    limit(`report:${res.locals.user}`, 20, DAY);
+    report("entry", e.id, reason, e.title, e.body);
+    res.status(201).end();
+  });
+  app.post("/api/seeks/:id/report", (req, res) => {
+    const { reason } = Reason.parse(req.body);
+    const s = db.prepare("SELECT id, title, body FROM seeks WHERE id = ?").get(req.params.id) as Seek | undefined;
+    if (!s) throw new HttpError(404, "Das Gesuch gibt es nicht mehr.");
+    limit(`report:${res.locals.user}`, 20, DAY);
+    report("seek", s.id, reason, s.title, s.body);
+    res.status(201).end();
+  });
+  app.use("/api/moderation", (_req, res, next) => {
+    if (!isModerator(res.locals.user)) throw new HttpError(403, "Nur für die Moderation.");
+    next();
+  });
+  app.get("/api/moderation/reports", (_req, res) => { res.json(db.prepare("SELECT * FROM reports ORDER BY day, id").all()); });
+  app.post("/api/moderation/reports/:id", (req, res) => {
+    const { remove } = z.object({ remove: z.boolean() }).parse(req.body);
+    const r = db.prepare("SELECT kind, ref_id FROM reports WHERE id = ?").get(req.params.id) as { kind: "entry" | "seek" | "match"; ref_id: string } | undefined;
+    if (!r) throw new HttpError(404, "Die Meldung ist schon erledigt.");
+    if (remove) {
+      if (r.kind === "entry") db.prepare("INSERT OR IGNORE INTO removed_research SELECT title FROM entries WHERE id = ? AND id IN (SELECT entry_id FROM research)").run(r.ref_id);
+      // Nur weiterhin öffentliche Einträge: Private gehen die Moderation nichts an.
+      db.prepare({ entry: "DELETE FROM entries WHERE id = ? AND scope = 'public'", seek: "DELETE FROM seeks WHERE id = ?", match: "DELETE FROM matches WHERE id = ?" }[r.kind]).run(r.ref_id);
+    }
+    db.prepare("DELETE FROM reports WHERE kind = ? AND ref_id = ?").run(r.kind, r.ref_id);
+    res.status(204).end();
+  });
+
+  // ---------- Apps ----------
+  app.get("/api/apps", (_req, res) => {
+    res.json(APPS.map(({ connector, ...a }) => ({ ...a, post: { label: a.post.label, maxLength: a.post.maxLength }, connectable: connector.configured() })));
+  });
+  const connectable = (id: string) => {
+    const a = findApp(id);
+    if (!a) throw new HttpError(404, "Diese App gibt es nicht.");
+    if (!a.connector.configured()) throw new HttpError(409, `Der Betreiber hat die Verbindung zu ${a.name} nicht eingerichtet.`);
+    return a;
+  };
+  app.post("/api/apps/:id/authorize", (req, res) => {
+    const { state } = z.object({ state: z.string().regex(/^[0-9a-f]{64}$/) }).parse(req.body);
+    res.json({ url: connectable(req.params.id).connector.authorizeUrl(state) });
+  });
+  // Das Zugangstoken geht an den Browser und wird hier nicht gespeichert: Es würde das Konto mit einem Klarnamen verknüpfen.
+  app.post("/api/apps/:id/connect", async (req, res) => {
+    const { code } = z.object({ code: text(2000) }).parse(req.body);
+    limit(`connect:${res.locals.user}`, 20, DAY);
+    res.json(await connectable(req.params.id).connector.connect(code));
+  });
+  app.post("/api/apps/:id/publish", async (req, res) => {
+    const a = connectable(req.params.id);
+    const b = z.object({ token: text(5000), author: z.string().regex(/^urn:li:person:[\w-]+$/), text: text(a.post.maxLength) }).parse(req.body);
+    limit(`publish:${res.locals.user}`, 20, DAY);
+    res.json(await a.connector.publish(b, b.text));
+  });
+
   // ---------- Claude ----------
   app.post("/api/tickets", (_req, res) => {
     limit(`ticket:${res.locals.user}`, 20, DAY);
@@ -347,6 +428,7 @@ export function createApp(dbPath: string) {
       profile: z.array(z.string().max(1000)).max(200).default([]),
       contacts: z.boolean().default(false),
       research: z.boolean().default(false),
+      apps: z.array(z.string()).max(50).default([]).transform((ids) => APPS.filter((a) => ids.includes(a.id))),
     }).parse(req.body);
     spend(res.locals.user);
     res.set({ "Content-Type": "text/event-stream", "X-Accel-Buffering": "no" });
@@ -374,6 +456,7 @@ export function createApp(dbPath: string) {
     if (e instanceof z.ZodError)
       return void res.status(400).json({ error: "Eingabe ungültig: " + e.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
     if (e.type === "entity.too.large") return void res.status(413).json({ error: "Zu viel Inhalt. Bitte einen neuen Chat beginnen." });
+    if (e instanceof AppError) return void res.status(502).json({ error: e.message });
     const status = e instanceof HttpError || (e.status && e.status < 500) ? e.status! : 500;
     if (status === 500) console.error(e);
     res.status(status).json({ error: status === 500 ? "Interner Fehler." : e.message });

@@ -74,7 +74,8 @@ export async function research(o: {
     // Erfundene oder nur behauptete Quellen fallen hier heraus.
     const sources = a.sources.filter((s) => /^https?:\/\//.test(s.url) && seen.has(norm(s.url)));
     const article = { title: existing?.title ?? a.title.trim().slice(0, 200), body: a.body, sources };
-    if (!a.publishable || !sources.length || !article.title || !a.body.trim()) return { ...article, id: null };
+    const removed = !existing && o.db.prepare("SELECT 1 FROM removed_research WHERE title = ?").get(article.title);
+    if (removed || !a.publishable || !sources.length || !article.title || !a.body.trim()) return { ...article, id: null };
     return { ...article, id: publish(o.db, article, Math.min(365, Math.max(1, a.valid_days)), existing?.id) };
   }
   throw new Error("Recherche nicht abgeschlossen.");

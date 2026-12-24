@@ -1,6 +1,6 @@
 // Alles in dieser Datei bleibt im Browser: Profil, Chatverläufe und der Schlüsselbund.
 // Der Schlüsselbund ist der EINZIGE Ort, an dem steht, welche anonymen Schlüssel zusammengehören.
-const empty = () => ({ profile: [], convs: [], keyring: [], seenSeeks: [], opened: [], hiddenTips: [], settings: { profile: false, contacts: false, research: true, alias: "" } });
+const empty = () => ({ profile: [], convs: [], keyring: [], seenSeeks: [], opened: [], hiddenTips: [], apps: {}, settings: { profile: false, contacts: false, research: true, alias: "" } });
 let slot = null;
 export let data = empty();
 
@@ -18,6 +18,7 @@ export function wipe() { localStorage.removeItem(slot); data = empty(); }
 const hex = (b) => [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
 export const newKey = () => hex(crypto.getRandomValues(new Uint8Array(32)));
 
+// App-Zugänge gehören nicht in Sicherungsdateien; nach dem Einlesen verbindet man sich neu.
 const ITER = 600_000;
 async function derive(pass, salt, iterations) {
   const raw = await crypto.subtle.importKey("raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveKey"]);
@@ -25,7 +26,7 @@ async function derive(pass, salt, iterations) {
 }
 export async function exportBackup(pass) {
   const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
-  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await derive(pass, salt, ITER), new TextEncoder().encode(JSON.stringify(data)));
+  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await derive(pass, salt, ITER), new TextEncoder().encode(JSON.stringify({ ...data, apps: {} })));
   return new Blob([salt, iv, ct], { type: "application/octet-stream" });
 }
 export async function importBackup(file, pass) {

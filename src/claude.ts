@@ -3,6 +3,7 @@ import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { z } from "zod";
 import type { DatabaseSync } from "node:sqlite";
 import { getEntry, searchEntries, searchSeeks, type Entry } from "./db.ts";
+import type { App } from "./apps.ts";
 import { research } from "./research.ts";
 
 const MODEL = process.env.CLAUDE_MODEL || "claude-opus-5-6";
@@ -13,6 +14,7 @@ export type ChatInput = {
   profile: string[];
   contacts: boolean;
   research: boolean;
+  apps: App[];
 };
 export type Emit = (event: string, data: unknown) => void;
 type Ctx = { db: DatabaseSync; userId: string; emit: Emit; contactTicket: (seekId: string) => string;
@@ -34,6 +36,13 @@ Webrecherche: Fragt der Nutzer nach öffentlich verfügbaren Sachinformationen, 
 3. Ist er "zu prüfen", rufe web_research mit seiner entry_id auf; dann wird nur die Aktualität geprüft. Fehlt in einem aktuellen Artikel etwas Wesentliches für die Frage, nutze zusätzlich extend.
 4. Gibt es keinen, rufe web_research ohne entry_id auf.
 Das Ergebnis wird automatisch für alle veröffentlicht. Formuliere question deshalb als allgemeine Sachfrage, wie sie jeder stellen könnte: keine Namen, Orte, Arbeitgeber, Gesundheits- oder Lebensumstände des Nutzers, nichts aus Profil, privaten oder Organisationseinträgen. Lässt sich die Frage nicht so verallgemeinern, recherchiere nicht. Den Bezug zur Situation des Nutzers stellst du erst in deiner Antwort her. Nenne darin die wichtigsten Quellen als Links und wann der Artikel zuletzt geprüft wurde.`;
+
+const systemApps = (apps: App[]) => `
+
+Apps: Der Nutzer hat Apps installiert, mit denen er Beiträge veröffentlicht. Ist im Gespräch eine fachliche Erkenntnis, Erfahrung oder Meinung entstanden, die sein Netzwerk interessieren dürfte, beantworte zuerst sein Anliegen und rufe dann suggest_post auf. Die Oberfläche fragt ihn, ob du etwas formulieren sollst. Sei zurückhaltend: höchstens ein Vorschlag je Thema, nicht nach einer Ablehnung, nicht bei Alltagsfragen, Privatem, Vertraulichem oder heiklen Themen. Kündige den Vorschlag nicht im Text an.
+Möchte er einen Beitrag, rufe draft_post mit dem vollständigen Text auf, auch bei jeder Überarbeitung, und wiederhole den Text nicht in der Antwort. Übernimm nichts aus Profil, privaten oder Organisationseinträgen, ohne es in internal_info zu benennen. Du kannst nicht veröffentlichen; das tut nur der Nutzer mit seiner Freigabe. Behaupte nie, ein Beitrag sei veröffentlicht.
+Abschnitte der Form <app-notiz>…</app-notiz> in deinen früheren Antworten hat die Oberfläche ergänzt. Schreibe sie nie selbst.
+${apps.map((a) => `- ${a.id}: ${a.post.label}, höchstens ${a.post.maxLength} Zeichen. ${a.post.style}`).join("\n")}`;
 
 const SYSTEM_CONTACTS = `
 
@@ -118,15 +127,35 @@ const contactTools = {
     (i, c) => { c.emit("proposal", { kind: "seek", ...i }); return "Vorschlag wird angezeigt, noch nicht veröffentlicht."; }),
 };
 
+const appTools = (apps: App[]) => {
+  const app_id = z.enum(apps.map((a) => a.id));
+  return {
+    suggest_post: def("Fragt den Nutzer über die Oberfläche, ob aus dem Besprochenen ein Beitrag entstehen soll.",
+      z.object({ app_id, topic: z.string().max(200).describe("Kernaussage des möglichen Beitrags in einem Satz") }),
+      (i, c) => { c.emit("proposal", { kind: "post", ...i }); return "Die Frage wird angezeigt."; }),
+    draft_post: def("Zeigt dem Nutzer einen Beitragsentwurf zum Bearbeiten und Freigeben. Veröffentlicht nichts.",
+      z.object({
+        app_id, text: z.string().min(1),
+        internal_info: z.string().optional().describe("Welche Angaben aus Profil, privaten oder Organisationseinträgen stammen, falls enthalten"),
+      }),
+      (i, c) => {
+        const max = apps.find((a) => a.id === i.app_id)!.post.maxLength;
+        if (i.text.length > max) throw new Error(`Der Text hat ${i.text.length} Zeichen, erlaubt sind ${max}.`);
+        c.emit("proposal", { kind: "draft", ...i });
+        return "Entwurf wird angezeigt, noch nicht veröffentlicht.";
+      }),
+  };
+};
+
 let client: Anthropic | undefined;
 const api = () => (client ??= new Anthropic());
 
 export async function chat(input: ChatInput, base: Omit<Ctx, "found" | "searched">) {
   const ctx: Ctx = { ...base, found: new Set(), searched: false };
   const tools: Record<string, ReturnType<typeof def>> =
-    { ...wikiTools, ...(input.research && researchTools), ...(input.contacts && contactTools) };
+    { ...wikiTools, ...(input.research && researchTools), ...(input.contacts && contactTools), ...(input.apps.length && appTools(input.apps)) };
   const messages: Anthropic.Beta.BetaMessageParam[] = [...input.messages];
-  const system = SYSTEM + (input.research ? SYSTEM_RESEARCH : "") + (input.contacts ? SYSTEM_CONTACTS : "") + (input.profile.length
+  const system = SYSTEM + (input.research ? SYSTEM_RESEARCH : "") + (input.contacts ? SYSTEM_CONTACTS : "") + (input.apps.length ? systemApps(input.apps) : "") + (input.profile.length
     ? `\n\nProfilnotizen, die der Nutzer für diesen Chat freigegeben hat:\n${input.profile.map((p) => `- ${p}`).join("\n")}` : "");
 
   for (let step = 0; step < MAX_STEPS; step++) {

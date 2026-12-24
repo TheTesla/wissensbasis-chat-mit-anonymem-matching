@@ -4,7 +4,7 @@ import * as store from "/store.js";
 
 const $ = (s) => document.querySelector(s);
 const TOKEN = "wissensnetz-token";
-let me = null, view = "chat", convId = null, running = null, matches = [], wiki = { q: "", scope: "" };
+let me = null, view = "chat", convId = null, running = null, matches = [], catalog = [], wiki = { q: "", scope: "" };
 
 // ---------- Hilfen ----------
 function h(tag, props = {}, ...kids) {
@@ -70,6 +70,9 @@ const toggle = (label, key) => h("label", { className: "toggle" },
 const SCOPES = { user: "Privat", org: "Organisation", public: "Öffentlich" };
 const badge = (e) => h("span", { className: `badge ${e.scope}` }, e.scope === "org" ? me.orgs.find((o) => o.id === e.org_id)?.name ?? "Organisation" : SCOPES[e.scope]);
 
+const SOURCE = "https://github.com/TheTesla/wissensbasis-chat-mit-anonymem-matching";
+const sourceLink = () => h("small", { className: "source" }, h("a", { href: SOURCE, target: "_blank", rel: "noopener noreferrer" }, "Quellcode (AGPL)"));
+
 // ---------- Anmeldung ----------
 function signedOut() {
   running?.abort(); me = null; matches = []; convId = null; localStorage.removeItem(TOKEN); closeDialog(); renderLogin();
@@ -87,7 +90,7 @@ function renderLogin(register = false) {
       field("Benutzername", h("input", { name: "name", required: true, autocomplete: "username", minLength: 3, maxLength: 30 }), register && "Erscheint nur bei Einträgen, die du unter deinem Namen teilst."),
       field("Passwort", h("input", { name: "password", type: "password", required: true, minLength: register ? 10 : 1, autocomplete: register ? "new-password" : "current-password" }), register && "Mindestens 10 Zeichen"),
       h("button", { className: "primary" }, register ? "Konto anlegen" : "Anmelden")),
-    h("button", { className: "link", onclick: () => renderLogin(!register) }, register ? "Ich habe schon ein Konto" : "Neues Konto anlegen")));
+    h("button", { className: "link", onclick: () => renderLogin(!register) }, register ? "Ich habe schon ein Konto" : "Neues Konto anlegen"), sourceLink()));
 }
 
 // ---------- Rahmen ----------
@@ -98,7 +101,7 @@ function sidebar() {
   return h("aside", {},
     h("div", { className: "brand" }, h("img", { src: "/icon.svg", alt: "", width: 28 }), "Wissensnetz"),
     h("button", { className: "primary", onclick: () => { convId = null; go("chat"); $("#input")?.focus(); } }, "Neuer Chat"),
-    h("nav", {}, nav("wiki", "Wiki"), nav("contacts", "Kontakte", waiting()), nav("profile", "Mein Profil"), nav("orgs", "Organisationen")),
+    h("nav", {}, nav("wiki", "Wiki"), nav("contacts", "Kontakte", waiting()), nav("profile", "Mein Profil"), nav("orgs", "Organisationen"), nav("apps", "Apps"), me.moderator && nav("reports", "Moderation")),
     h("h3", {}, "Verlauf"),
     h("div", { className: "convs" }, store.data.convs.map((c) => h("div", { className: view === "chat" && c.id === convId ? "conv on" : "conv" },
       h("button", { onclick: () => { convId = c.id; go("chat"); } }, c.title),
@@ -107,14 +110,15 @@ function sidebar() {
         if (c.id === convId) { running?.abort(); convId = null; }
         store.data.convs = store.data.convs.filter((x) => x !== c); store.save(); render();
       } }, "×")))),
-    h("div", { className: "who" }, h("span", {}, me.name), h("button", { className: "link", onclick: act(async () => { await api("POST", "/logout"); signedOut(); }) }, "Abmelden")));
+    h("div", { className: "who" }, h("span", {}, me.name), h("button", { className: "link", onclick: act(async () => { await api("POST", "/logout"); signedOut(); }) }, "Abmelden")),
+    sourceLink());
 }
 function render() {
   if (!me) return renderLogin();
   $("#app").replaceChildren(sidebar(), h("main", { id: "main" },
     h("button", { className: "burger icon", "aria-label": "Menü", onclick: () => $("#app").classList.toggle("menu") }, "☰"),
     h("div", { id: "view", className: view })));
-  ({ chat: viewChat, wiki: viewWiki, contacts: viewContacts, profile: viewProfile, orgs: viewOrgs })[view]($("#view"));
+  ({ chat: viewChat, wiki: viewWiki, contacts: viewContacts, profile: viewProfile, orgs: viewOrgs, apps: viewApps, reports: viewReports })[view]($("#view"));
 }
 const refreshSidebar = () => $("aside")?.replaceWith(sidebar());
 
@@ -141,11 +145,14 @@ function viewChat(root) {
   root.append(log, form);
   log.scrollTop = log.scrollHeight;
 }
+/** Karten sind für Claude sonst unsichtbar; ohne diese Notizen könnte es Entwürfe nicht überarbeiten. */
+const forClaude = (m) => [m.content, ...(m.cards ?? []).map((k) => k.kind === "draft" ? `<app-notiz>Entwurf (${k.app_id}${k.done ? ", " + k.done : ""}):\n${k.text}</app-notiz>`
+  : k.kind === "post" ? `<app-notiz>Beitrag vorgeschlagen: ${k.topic}${k.done ? ` (${k.done})` : ""}</app-notiz>` : "")].filter(Boolean).join("\n\n");
 async function send(text) {
   let c = conv();
   if (!c) { c = { id: crypto.randomUUID(), title: text.slice(0, 60), messages: [] }; store.data.convs.unshift(c); convId = c.id; }
   c.messages.push({ role: "user", content: text });
-  const history = c.messages.filter((m) => m.content.trim()).map(({ role, content }) => ({ role, content }));
+  const history = c.messages.map((m) => ({ role: m.role, content: forClaude(m) })).filter((m) => m.content.trim());
   const reply = { role: "assistant", content: "", cards: [] };
   c.messages.push(reply);
   const abort = (running = new AbortController());
@@ -160,7 +167,7 @@ async function send(text) {
   try {
     store.save(); render(); paint();
     const s = store.data.settings;
-    const res = await request("POST", "/chat", { messages: history, contacts: s.contacts, research: s.research, profile: s.profile ? store.data.profile.map((p) => p.text) : [] }, auth(), abort.signal);
+    const res = await request("POST", "/chat", { messages: history, contacts: s.contacts, research: s.research, apps: Object.keys(store.data.apps), profile: s.profile ? store.data.profile.map((p) => p.text) : [] }, auth(), abort.signal);
     const on = {
       text: ({ t }) => { reply.content += t; status = ""; },
       status: ({ text }) => { status = text; },
@@ -201,7 +208,7 @@ async function announce(p, reply, c) {
   const key = store.newKey();
   const { id } = await anon(key, "POST", "/matches", { seek_id: p.seek_id, ticket: p.ticket, alias: alias() });
   store.data.keyring.push({ kind: "guest", id, key, label: p.topic });
-  reply.cards.push({ kind: "contact", id: crypto.randomUUID(), match: id, topic: p.topic, description: p.description });
+  reply.cards.push({ kind: "contact", id: crypto.randomUUID(), match: id, seek: p.seek_id, topic: p.topic, description: p.description });
   store.save(); poll();
   if (view === "chat" && convId === c.id && !running) render();
 }
@@ -211,6 +218,11 @@ function card(c) {
     c.done ? h("p", { className: "muted" }, c.done) : h("div", { className: "row" }, actions, h("button", { onclick: () => done("Verworfen") }, "Verwerfen")));
   if (c.kind === "published") return h("p", { className: "muted" }, c.updated ? "In der Wissensbasis aktualisiert: " : "In der Wissensbasis veröffentlicht: ",
     h("button", { className: "link", onclick: act(() => openEntry(c.entry)) }, c.title));
+  if (c.kind === "post") return h("section", { className: "card" }, h("h4", {}, `Was wir gerade besprochen haben, ergäbe einen guten ${appOf(c).post.label}`), h("p", {}, c.topic),
+    c.done ? h("p", { className: "muted" }, c.done) : [h("p", {}, "Soll ich etwas formulieren? Veröffentlicht wird erst, wenn du es freigibst."), h("div", { className: "row" },
+      h("button", { className: "primary", onclick: () => { if (running) return toast("Bitte die laufende Antwort abwarten."); done("angenommen"); send(`Ja, formuliere bitte einen ${appOf(c).post.label}: ${c.topic}`); } }, "Ja, formulieren"),
+      h("button", { onclick: () => done("abgelehnt") }, "Nein danke"))]);
+  if (c.kind === "draft") return draftCard(c, done);
   if (c.kind === "entry") return box(`Wiki-Vorschlag: ${c.title}`, markdown(c.body), h("button", { className: "primary", onclick: () => editEntry({ title: c.title, body: c.body, scope: "user" }, () => done("Gespeichert")) }, "Prüfen und speichern"));
   if (c.kind === "profile") return box("Für dein Profil merken?", h("p", {}, c.text), h("button", { className: "primary", onclick: () => { addNote(c.text); done("Lokal gespeichert"); } }, "Merken"));
   if (c.kind === "seek") return box(`Kontaktgesuch: ${c.topic}`, h("p", {}, c.description), h("button", { className: "primary", onclick: () => editSeek(c, () => done("Veröffentlicht")) }, "Prüfen und veröffentlichen"));
@@ -218,7 +230,8 @@ function card(c) {
     h("p", { className: "muted" }, c.done ?? "Die Person weiß nur, dass ihr Thema angesprochen wurde. Ein Chat entsteht erst, wenn beide zustimmen."),
     !c.done && h("div", { className: "row" },
       h("button", { className: "primary", onclick: act(async () => { await decide(c.match, true); done("Interesse gemeldet. Unter „Kontakte“ siehst du, ob es ein Match gibt."); }) }, "Kontakt gewünscht"),
-      h("button", { onclick: act(async () => { await decide(c.match, false); done("Kein Interesse"); }) }, "Nein danke")));
+      h("button", { onclick: act(async () => { await decide(c.match, false); done("Kein Interesse"); }) }, "Nein danke"),
+      c.seek && reportButton((reason) => api("POST", `/seeks/${c.seek}/report`, { reason }))));
 }
 
 // ---------- Wiki ----------
@@ -254,6 +267,7 @@ async function openEntry(id) {
     e.editable && h("button", { className: "primary", onclick: () => editEntry(e) }, "Bearbeiten"),
     e.owned && e.scope !== "public" && h("button", { onclick: () => publishAnon(e.title, e.body) }, "Anonym veröffentlichen"),
     e.owned && h("button", { className: "danger", onclick: act(() => remove(() => api("DELETE", `/entries/${id}`))) }, "Löschen"),
+    e.scope === "public" && !e.owned && !mineAnon && reportButton((reason) => api("POST", `/entries/${id}/report`, { reason })),
     mineAnon && h("button", { className: "danger", onclick: act(() => remove(async () => { await anon(mineAnon.key, "DELETE", `/entries/${id}`); dropKey(id); })) }, "Mein anonymer Beitrag: löschen")));
 }
 function editEntry(e, after) {
@@ -410,7 +424,8 @@ async function openTalk(m) {
   }));
   const d = dialog(`${m.other} · ${m.topic}`, log, h("form", { className: "row", onsubmit: act(async () => {
     await anon(key, "POST", `/matches/${m.id}/messages`, { body: input.value }); input.value = ""; await load(); input.focus();
-  }) }, input, h("button", { className: "primary" }, "Senden")), h("small", { className: "muted" }, "Der Betreiber kann diese Nachrichten technisch lesen. Gib persönliche Daten nur weiter, wenn du es möchtest."));
+  }) }, input, h("button", { className: "primary" }, "Senden")), h("small", { className: "muted" }, "Der Betreiber kann diese Nachrichten technisch lesen. Gib persönliche Daten nur weiter, wenn du es möchtest."),
+    h("div", { className: "row" }, reportButton((reason) => anon(key, "POST", `/matches/${m.id}/report`, { reason }), "Die Moderation sieht dann den Chatverlauf. ")));
   await load();
   const timer = setInterval(() => load().catch((e) => { if (e.status === 404) { clearInterval(timer); toast("Der Kontakt wurde beendet."); closeDialog(); } }), 3000);
   d.addEventListener("close", () => { clearInterval(timer); poll().then(() => view === "contacts" && render()); }, { once: true });
@@ -452,12 +467,81 @@ function viewOrgs(root) {
     h("h2", {}, "Beitreten oder gründen"), mini("Einladungscode", "invite", "Beitreten", "/orgs/join"), mini("Name der neuen Organisation", "name", "Gründen", "/orgs"));
 }
 
+// ---------- Apps ----------
+const appOf = (c) => catalog.find((a) => a.id === c.app_id) ?? { id: c.app_id, name: c.app_id, post: { label: "Beitrag", maxLength: 3000 } };
+const connection = (id) => { const c = store.data.apps[id]?.connection; return c && c.expires > Date.now() ? c : null; };
+function draftCard(c, done) {
+  const a = appOf(c), con = connection(a.id), count = h("small", { className: "muted" });
+  const update = () => { count.textContent = `${text.value.length} / ${a.post.maxLength} Zeichen`; };
+  const text = h("textarea", { rows: 10, value: c.text, maxLength: a.post.maxLength, "aria-label": `${a.post.label}, Entwurf`, disabled: Boolean(c.done), oninput: update, onchange: () => { c.text = text.value; store.save(); } });
+  update();
+  return h("section", { className: "card" }, h("h4", {}, `Entwurf: ${a.post.label}`), text, count,
+    c.internal_info && h("p", { className: "notice" }, `Vor der Freigabe prüfen, enthält eventuell Internes: ${c.internal_info}`),
+    c.done ? h("p", { className: "muted" }, c.done, c.url && [" ", h("a", { href: c.url, target: "_blank", rel: "noopener noreferrer" }, "Ansehen")]) : h("div", { className: "row" },
+      con ? h("button", { className: "primary", onclick: act(async () => {
+        c.text = text.value; store.save();
+        const r = await api("POST", `/apps/${a.id}/publish`, { token: con.token, author: con.author, text: c.text });
+        c.url = r.url; done("veröffentlicht");
+      }) }, `Freigeben und als ${con.name} veröffentlichen`)
+        : h("button", { className: "primary", onclick: act(async () => { c.text = text.value; store.save(); await navigator.clipboard.writeText(c.text); window.open(a.openUrl, "_blank", "noopener"); toast("Text kopiert. Füge ihn dort ein."); }) }, `Kopieren und ${a.name} öffnen`),
+      h("button", { onclick: () => done("verworfen") }, "Verwerfen"),
+      !con && a.connectable && h("button", { className: "link", onclick: () => go("apps") }, "Zum direkten Veröffentlichen verbinden")),
+    !c.done && h("small", { className: "muted" }, "Änderungswünsche kannst du einfach in den Chat schreiben."));
+}
+function viewApps(root) {
+  root.append(h("header", {}, h("h1", {}, "Apps")), h("p", { className: "muted" }, "Apps geben Claude im Chat neue Möglichkeiten. Welche du installiert hast und deine Zugänge speichert nur dieser Browser."),
+    h("div", { className: "list" }, catalog.map((a) => {
+      const inst = store.data.apps[a.id], con = connection(a.id);
+      const set = (v) => { v ? (store.data.apps[a.id] = v) : delete store.data.apps[a.id]; store.save(); render(); };
+      return h("div", { className: "item" }, h("strong", {}, a.name), inst && h("span", { className: "badge match" }, con ? `Verbunden als ${con.name}` : "Installiert"), h("p", {}, a.tagline),
+        h("ul", {}, a.permissions.map((p) => h("li", {}, p))),
+        inst && !a.connectable && h("p", { className: "muted" }, `Direktes Veröffentlichen ist auf diesem Server nicht eingerichtet. Entwürfe kannst du kopieren und bei ${a.name} einfügen.`),
+        con && h("p", { className: "muted" }, `Zugang gültig bis ${new Date(con.expires).toLocaleDateString("de")}. Endgültig entziehen kannst du ihn in den Einstellungen von ${a.name}.`),
+        h("div", { className: "row" }, !inst && h("button", { className: "primary", onclick: () => set({}) }, "Installieren"),
+          inst && a.connectable && !con && h("button", { className: "primary", onclick: act(async () => {
+            const state = store.newKey(); sessionStorage.setItem("app-state", state);
+            location.href = (await api("POST", `/apps/${a.id}/authorize`, { state })).url;
+          }) }, `Mit ${a.name} verbinden`),
+          con && h("button", { onclick: () => set({}) }, "Trennen"), inst && h("button", { onclick: () => set(null) }, "Entfernen")));
+    })));
+}
+/** Rückkehr von der Anmeldung beim Dienst (/apps/<id>/callback). */
+async function finishConnect() {
+  const id = location.pathname.match(/^\/apps\/([\w-]+)\/callback$/)?.[1];
+  if (!id) return;
+  const q = new URLSearchParams(location.search), state = sessionStorage.getItem("app-state");
+  sessionStorage.removeItem("app-state"); history.replaceState(null, "", "/"); view = "apps";
+  if (q.get("error")) return toast("Die Verbindung wurde abgebrochen.");
+  // Ohne passenden state könnte jemand einem Nutzer ein fremdes Konto unterschieben.
+  if (!state || q.get("state") !== state || !q.get("code")) return toast("Die Verbindung konnte nicht bestätigt werden. Bitte erneut versuchen.");
+  try { store.data.apps[id] = { connection: await api("POST", `/apps/${id}/connect`, { code: q.get("code") }) }; store.save(); toast("Verbunden"); }
+  catch (e) { toast(e.message); }
+}
+
+// ---------- Melden und Moderation ----------
+const reportButton = (submit, hint = "") => h("button", { onclick: act(async () => {
+  const reason = prompt(`${hint}Was stimmt hier nicht?`)?.trim();
+  if (reason) { await submit(reason); toast("Danke, die Meldung ist eingegangen."); }
+}) }, "Melden");
+async function viewReports(root) {
+  const list = h("div", { className: "list" }), kinds = { entry: "Öffentlicher Eintrag", seek: "Kontaktgesuch", match: "Kontakt-Chat" };
+  root.append(h("header", {}, h("h1", {}, "Moderation")), h("p", { className: "muted" }, "Wer gemeldet hat, wird nicht gespeichert."), list);
+  try {
+    const rows = await api("GET", "/moderation/reports");
+    const act2 = (r, remove) => act(async () => { if (remove && !confirm(`„${r.title}“ endgültig entfernen?`)) return; await api("POST", `/moderation/reports/${r.id}`, { remove }); render(); });
+    list.replaceChildren(...(rows.length ? rows.map((r) => h("div", { className: "item" }, h("strong", {}, r.title), h("span", { className: "badge" }, kinds[r.kind]),
+      h("p", { className: "notice" }, r.reason), h("pre", { className: "excerpt" }, r.excerpt), h("small", {}, r.day),
+      h("div", { className: "row" }, h("button", { className: "danger", onclick: act2(r, true) }, r.kind === "match" ? "Kontakt beenden" : "Entfernen"), h("button", { onclick: act2(r, false) }, "In Ordnung"))))
+      : [h("p", { className: "muted" }, "Keine offenen Meldungen.")]));
+  } catch (e) { toast(e.message); }
+}
+
 // ---------- Start ----------
 async function start() {
   if (!localStorage.getItem(TOKEN)) return renderLogin();
-  try { me = await api("GET", "/me"); }
+  try { [me, catalog] = await Promise.all([api("GET", "/me"), api("GET", "/apps")]); }
   catch (e) { if (e.status === 401) localStorage.removeItem(TOKEN); else toast(e.message); return renderLogin(); }
-  store.open(me.id); view = "chat"; convId = null; render(); poll();
+  store.open(me.id); view = "chat"; convId = null; await finishConnect(); render(); poll();
 }
 setInterval(poll, 10_000);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });

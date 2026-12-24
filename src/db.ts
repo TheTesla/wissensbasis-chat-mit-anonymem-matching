@@ -75,6 +75,19 @@ CREATE TABLE IF NOT EXISTS org_profiles (
 CREATE TRIGGER IF NOT EXISTS org_profiles_ad AFTER DELETE ON org_profiles BEGIN
   DELETE FROM entries WHERE id = old.entry_id; END;
 
+-- Meldungen enthalten nie, wer gemeldet hat. excerpt haelt fest, was zum Zeitpunkt der Meldung dort stand.
+CREATE TABLE IF NOT EXISTS reports (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('entry','seek','match')),
+  ref_id TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  title TEXT NOT NULL,
+  excerpt TEXT NOT NULL,
+  day TEXT NOT NULL
+);
+-- Titel entfernter Rechercheartikel, damit die Automatik sie nicht gleich wieder anlegt.
+CREATE TABLE IF NOT EXISTS removed_research (title TEXT PRIMARY KEY COLLATE NOCASE);
+
 -- Kontaktgesuche und Treffer kennen ausschliesslich anonyme Schluessel.
 CREATE TABLE IF NOT EXISTS seeks (
   n INTEGER PRIMARY KEY,

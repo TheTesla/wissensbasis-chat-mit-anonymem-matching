@@ -33,6 +33,10 @@ function answer(b: Body) {
   const words = (q.match(/\p{L}{5,}/gu) ?? ["nichts"]).join(" ");
   if (/^ich suche/i.test(q) && has("propose_contact_seek") && !result("propose_contact_seek"))
     return call("propose_contact_seek", { topic: q.replace(/^ich suche /i, "").slice(0, 80), description: q });
+  if (/formuliere/i.test(q) && has("draft_post") && !result("draft_post"))
+    return call("draft_post", { app_id: "linkedin", text: "Demo-Entwurf (simuliert).\n\nWiederverwenden schlägt Neukauf. #OpenSource" });
+  if (/gelernt/i.test(q) && has("suggest_post") && !result("suggest_post"))
+    return call("suggest_post", { app_id: "linkedin", topic: "Wiederverwenden schlägt Neukauf" });
   if (has("find_contact_seekers")) {
     const r = result("find_contact_seekers");
     if (r === undefined) return call("find_contact_seekers", { keywords: words });

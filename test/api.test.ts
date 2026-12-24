@@ -5,9 +5,21 @@ import type { Server } from "node:http";
 import { randomBytes } from "node:crypto";
 import { startMock } from "./mock.ts";
 
+const linkedin: { url: string; headers: Headers; body: string }[] = [];
 let base = "", server: Server, mock: Awaited<ReturnType<typeof startMock>>, db: ReturnType<typeof import("../src/db.ts").openDb>;
 before(async () => {
   mock = await startMock();
+  Object.assign(process.env, { MODERATORS: "Mona", PUBLIC_URL: "https://wissen.example/", LINKEDIN_CLIENT_ID: "cid", LINKEDIN_CLIENT_SECRET: "geheim" });
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (!u.includes("linkedin.com")) return real(url, init);
+    linkedin.push({ url: u, headers: new Headers(init?.headers), body: String(init?.body ?? "") });
+    if (u.endsWith("/accessToken")) return Response.json({ access_token: "li-token", expires_in: 5000 });
+    if (u.endsWith("/userinfo")) return Response.json({ sub: "abc-1", name: "Erika" });
+    if (new Headers(init?.headers).get("authorization") !== "Bearer li-token") return new Response("", { status: 401 });
+    return new Response(null, { status: 201, headers: { "x-restli-id": "urn:li:share:7" } });
+  };
   const { createApp } = await import("../src/server.ts");
   const a = createApp(":memory:");
   db = a.db;
@@ -164,6 +176,66 @@ test("Öffentliches Organisationsprofil", async () => {
   assert.equal((await c("DELETE", `/orgs/${org.id}/profile`)).status, 403);
   await b("DELETE", `/orgs/${org.id}/membership`);
   assert.equal((await c("GET", `/entries/${id}`)).status, 404, "verschwindet mit der Organisation");
+});
+
+test("LinkedIn-App: vorschlagen, entwerfen, nur nach Freigabe veröffentlichen", async () => {
+  const u = await user("otto");
+  assert.ok(!(await chat(u, "Heute habe ich gelernt zu reparieren")).some((e) => e.event === "proposal"), "nicht installiert: kein Vorschlag");
+  const of = async (t: string) => (await chat(u, t, { apps: ["linkedin", "gibtsnicht"] })).find((e) => e.event === "proposal")!.data;
+  assert.equal((await of("Heute habe ich gelernt zu reparieren")).kind, "post");
+  const draft = await of("Ja, formuliere bitte einen Post");
+  assert.equal(draft.kind, "draft"); assert.equal(linkedin.length, 0, "ohne Freigabe kein Kontakt zu LinkedIn");
+  assert.ok(!mock.requests.at(-1)!.tools!.some((t) => /publish/.test(t.name)));
+
+  const url = new URL((await u("POST", "/apps/linkedin/authorize", { state: "a".repeat(64) })).body.url);
+  assert.equal(url.searchParams.get("redirect_uri"), "https://wissen.example/apps/linkedin/callback");
+  const con = (await u("POST", "/apps/linkedin/connect", { code: "c" })).body;
+  assert.equal(con.author, "urn:li:person:abc-1");
+  const pub = await u("POST", "/apps/linkedin/publish", { token: con.token, author: con.author, text: draft.text + " (a_b)" });
+  assert.equal(pub.body.url, "https://www.linkedin.com/feed/update/urn%3Ali%3Ashare%3A7");
+  const sent = JSON.parse(linkedin.at(-1)!.body);
+  assert.match(sent.commentary, /\{hashtag\|\\#\|OpenSource\} \\\(a\\_b\\\)$/);
+  const expired = await u("POST", "/apps/linkedin/publish", { token: "alt", author: con.author, text: "x" });
+  assert.equal(expired.status, 502, "kein 401, sonst würde der Nutzer hier abgemeldet"); assert.match(expired.body.error, /neu verbinden/);
+  const all = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND sql NOT LIKE '%VIRTUAL%'").all().map((t) => JSON.stringify(db.prepare(`SELECT * FROM "${t.name}"`).all(), (_k, v) => v instanceof Uint8Array ? "" : v)).join();
+  assert.doesNotMatch(all, /li-token|abc-1|Erika/, "Zugang wird nicht gespeichert");
+});
+
+test("Melden und Moderation", async () => {
+  const [mod, u] = [await user("Mona"), await user("paul")];
+  assert.equal((await mod("GET", "/me")).body.moderator, true);
+  assert.equal((await u("GET", "/moderation/reports")).status, 403);
+  const mk = async (scope: string) => (await mod("POST", "/entries", { title: `Unfug ${scope}`, body: "falsch", scope })).body.id;
+  const [pub, priv] = [await mk("public"), await mk("user")];
+  assert.equal((await u("POST", `/entries/${pub}/report`, { reason: "stimmt nicht" })).status, 201);
+  assert.equal((await u("POST", `/entries/${priv}/report`, { reason: "x" })).status, 404);
+  const [r] = (await mod("GET", "/moderation/reports")).body;
+  assert.equal(r.reason, "stimmt nicht"); assert.ok(!JSON.stringify(r).includes("paul"));
+  await mod("POST", `/moderation/reports/${r.id}`, { remove: true });
+  assert.equal((await u("GET", `/entries/${pub}`)).status, 404);
+  assert.equal((await mod("GET", "/moderation/reports")).body.length, 0);
+
+  // Entfernte Rechercheartikel kommen nicht automatisch wieder.
+  db.exec("DELETE FROM entries WHERE id IN (SELECT entry_id FROM research)");
+  const ask = () => chat(u, "Welcher 3D-Drucker ist gut?", { research: true });
+  const id = (await ask()).find((e) => e.event === "published")!.data.id;
+  await u("POST", `/entries/${id}/report`, { reason: "falsch" });
+  await mod("POST", `/moderation/reports/${(await mod("GET", "/moderation/reports")).body[0].id}`, { remove: true });
+  assert.ok(!(await ask()).some((e) => e.event === "published"));
+
+  // Kontakt-Chat: Verlauf wird erst durch die Meldung sichtbar.
+  const [sk, gk] = [key(), key()];
+  const seek = (await anon(sk, "POST", "/seeks", { ticket: await ticket(u), topic: "Segelfliegen", description: "Suche Leute", alias: "S" })).body.id;
+  const hit = (await chat(u, "Ich mag Segelfliegen", { contacts: true })).find((e) => e.event === "contact")!.data;
+  const m = (await anon(gk, "POST", "/matches", { seek_id: seek, ticket: hit.ticket, alias: "G" })).body.id;
+  for (const k of [sk, gk]) await anon(k, "POST", `/matches/${m}/decision`, { ok: true });
+  await anon(gk, "POST", `/matches/${m}/messages`, { body: "Beleidigung" });
+  assert.equal((await anon(key(), "POST", `/matches/${m}/report`, { reason: "x" })).status, 404);
+  await anon(sk, "POST", `/matches/${m}/report`, { reason: "beleidigt mich" });
+  const mr = (await mod("GET", "/moderation/reports")).body[0];
+  assert.equal(mr.excerpt, "Gemeldete Person: Beleidigung");
+  await mod("POST", `/moderation/reports/${mr.id}`, { remove: true });
+  assert.equal((await anon(gk, "GET", "/matches")).body.length, 0);
 });
 
 test("Suche: Teilwörter, kurze Begriffe und Sonderzeichen", async () => {
